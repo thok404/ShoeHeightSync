@@ -8,7 +8,7 @@
 - 输入是模型上的 `ShoeHeightConfig`：每双鞋低于地面多少毫米，哪双是主鞋。
 - 输出是抬高了的骨架和视角球，加上 FX 层和 Base 层里几个 `ShoeHeight …` 动画层。
 - 主鞋靠上传时的静态调整；其他鞋靠游戏里的动画层，并用 Temporary Pose Space 移动视角。
-- 最重要的未知数：**VR 半身和全身的客户端表现仍需验证**。改动画层之前，先看[待办](#待办)第一条。
+- 最重要的未知数：**2.1.2 的客户端表现还没验证**，尤其是 VR 半身。改动画层之前，先看[待办](#待办)第一条。
 
 ## 搭环境
 
@@ -47,7 +47,7 @@ tools/pack.py                     不开 Unity 就能打出 .unitypackage
 flowchart TD
   A["Resolving 阶段，在 Modular Avatar 之前<br/>BuildPass.Verify"] --> B["和场景里的设置比对，有变化就提醒"]
   B --> C["StandOnMainShoe：放一个 MA Floor Adjuster<br/>骨架和视角球抬高到主鞋的高度"]
-  C --> D["登记两个本地参数 Level / Busy"]
+  C --> D["登记四个本地参数<br/>Level / Busy / HipsHeld / ViewLevel"]
   D --> E["MA、VRCFury 等处理完换装"]
   E --> F["Optimizing 阶段，在 AAO 之前<br/>BuildPass.Execute"]
   F --> G["Builder.Visibility：找出控制每双鞋显隐的曲线<br/>复制成动画参数"]
@@ -67,11 +67,16 @@ flowchart TD
 | `ShoeHeightSync` | Bool，同步 | 菜单 | 总开关 |
 | `/Level` | Int，本地 | FX `ShoeHeight Apply` | 鞋高档位，0 = 主鞋高度 |
 | `/Busy` | Bool，本地 | 其他工具的状态（`WatchOthers` 加的驱动） | 其他工具正占用视角 |
+| `/HipsHeld` | Bool，本地 | 同上 | 其他工具最后一次把髋部交给了动画 |
+| `/ViewLevel` | Int，本地 | `ShoeHeight View`；离开座位时由 Sitting 层写 0 | 视角在哪一档，255 = 正在移动 |
 | `/OnN`、`/ShoeN`、`/Ready`、`/One`、`/Worn`、`/StableShoe` | Float，FX 内部 | 动画曲线 | 可见性和稳定候选 |
-| `/ViewLevel`、`/ViewOwned`、`/Clock` | Base 内部 | `ShoeHeight View` | 本地视角的档位、归属和计时 |
+| `/ViewOwned`、`/Clock`、`/Count` | Base 内部 | `ShoeHeight View` | 视角归属、计时和进入次数 |
+| `/Calm` | Base 内部 | `ShoeHeight Calm` | 1 = 没有移动，也没有其他工具的姿势。桌面可以移动视角 |
+| `/Still` | Base 内部 | `ShoeHeight Still` | 1 = 在 `/Calm` 的基础上站直了。VR 可以移动视角 |
+| `/PosedN` | Base 内部 | 其他工具的状态（`WatchPoses` 加的驱动） | 其他工具正在播放坐姿、躺姿 |
 | `/DesktopSeen`、`/Desktop/*` | Base 内部 | 视角驱动、同步层 | 上一次采样姿势与当前姿势权重 |
 
-`/Level`、`/Busy` 需要跨控制器传值，只登记为本地参数。
+前四个本地参数需要跨控制器传值，所以登记为不同步的表情参数。
 
 ## 游戏里的动画层
 
@@ -81,7 +86,13 @@ flowchart TD
 
 - `ShoeHeight To floor` 和 `ShoeHeight From floor` 同步主动作层，只对根应用相反的旋转，把 `ShoeHeight Body` 的加法位移保持在竖直方向。身体过渡 0.18 秒。
 - `ShoeHeight Desktop weights` 仅在 `Standing`、`Crouching`、`Prone` 各有一个且 `Upright` 为 Float 时生成。只读取权重，不复制原状态行为。
-- `ShoeHeight View` 在本地按档位变化采样头部，既不接管头和髋部追踪，也不写 `Upright`。桌面输入变化时，仅在持有视角且其他工具未占用时释放旧视角。等最终姿势权重超过 0.999，再经过一次 Animator 求值，确认姿势和档位未变后采样。VR 不因姿势变化走此路径。
+- `ShoeHeight Calm` 和 `ShoeHeight Still` 判断现在能不能移动视角，条件都要保持 0.4 秒。`Calm`：没有移动、站在地上、没有座位、AFK、舞蹈和其他工具的坐躺姿。`Still` 再加上 `Upright` 高于 0.95、播放的是站姿。
+- `ShoeHeight View` 在本地移动视角，不写 `Upright`，不接管头部。分三条路：
+  - **VR**：`Follow` → `Arrived`。`Still` 为 1 且 `Upright` 高于这双鞋的门槛时，连续进入姿势空间 14 次，期间髋部听动画，结束或被打断（`Interrupted`、`Bent`）时还给追踪。`HipsHeld` 为 1 时走带 `held` 的状态，不碰髋部。
+  - **VR，达不到门槛**：退回上传视角比留在原处更准时，走 `Let go` → `Release view`。
+  - **其他工具占用着视角**：换鞋时走 `Tool pose`，同样连续进入，不碰髋部。工具在身体升降途中接管时，先经过 `External pose, body moving`，再跟一次。
+  - **桌面**：身体到位后采样一次。细节见下。
+- 桌面输入变化时，仅在持有视角且其他工具未占用时释放旧视角。等最终姿势权重超过 0.999，再经过一次 Animator 求值，确认姿势和档位未变、没有在走路后采样。
 - 其他工具进入 Temporary Pose Space 时 `Busy` 为 1，本层让出视角。它们的退出动作由 `WatchOthers` 去掉，改由本层的 `Release view` 代做：只有它们确实占用过视角才退出，然后按当前鞋高重新采样。Sitting 控制器保留自己的退出。原因见[决策记录](decisions.md#212-只采样一次其他工具的清除仍由本插件代做)。
 
 ## 不能破坏的规则
@@ -90,8 +101,10 @@ flowchart TD
 
 1. **场景里的模型不能被改动**。只新增 `ShoeHeightSync` 配置及开关；旧名称迁移需要用户主动点击，其他一切只在构建副本里做。
 2. **不要把缩放骨架当成主要做法**。用户用过 1.0 后明确否定了它。
-3. **换鞋不能改变姿势**。不能把 VR 的 `Upright` 波动当成重新采样请求。桌面 C/Z 需要核对最终动作权重。
+3. **换鞋不能改变姿势**。不能把 VR 的 `Upright` 波动当成重新采样请求，它只能决定「现在能不能移动视角」。桌面 C/Z 需要核对最终动作权重。
    也不能让其他工具的「退出姿势空间」原样生效：很多姿势工具每次回到站姿都会退出一次，鞋子的视角会跟着丢掉。
+   VR 里不要在蹲、坐、趴或头显被调低时进入姿势空间：当时的高度会被当成站立高度。原因见[决策记录](decisions.md#212-vr-改成-height-式的跟随)。接管髋部后，每一条离开的路都要还给追踪，除非 `HipsHeld` 说明其他工具锁着它。
+   VR 里开始移动视角的 `Upright` 门槛要跟着鞋高差走，不要改回固定值，见[第二轮审计](decisions.md#212-第二轮审计)。
 4. **加法动画必须带至少一条肌肉曲线**，否则 Unity 忽略它的 `RootT.y`，人物不会升高。现在用的是值为 0 的 `Spine Front-Back`。
 5. **不要在同步层重复原状态行为**，否则其他工具的参数驱动也会重复执行。
 6. **只动画物体开关，不动画约束的权重**。VRChat 的镜子副本不复制约束设置。
@@ -112,7 +125,7 @@ Unity 里打开 **Window → General → Test Runner → EditMode**，运行 `Sh
 Unity.exe -batchmode -projectPath <项目> -runTests -testPlatform EditMode -assemblyNames ShoeHeightSync.Tests -testResults results.xml -logFile unity.log
 ```
 
-覆盖测量、重新检测、构建结果、每档高度是否精确，以及「换鞋不改变姿势」「头显高度变化不会触发视角重设」。
+覆盖测量、重新检测、构建结果、每档高度是否精确，以及「换鞋不改变姿势」「头显高度变化不会触发视角重设」「VR 只在站直不动时移动视角」「髋部一定会还给追踪，也不抢其他工具锁住的髋部」。
 
 ### 2. 运行模式检查
 
@@ -122,9 +135,15 @@ Unity.exe -batchmode -projectPath <项目> -runTests -testPlatform EditMode -ass
 2. 在场景里建一个空物体，加上 `LyumaAv3Emulator` 组件，进入 Play。
 3. 菜单 **Tools → 鞋底高度同步 开发 → 运行模式：逐套换装并记录**，桌面和 VR 半身各跑一次。每次约 1 分钟，结果在 Console 和 `Library/ShoeHeightSync/probe.txt`，最后一行是 `PASS` 或 `FAIL`。
 
-测试人偶自带一个模拟的姿势工具：每次回到站姿都退出姿势空间。真实模型常有这种工具，没有它时，检查会漏掉「站起来后视角丢失」这类问题。
+测试人偶自带一个模拟的姿势工具：每次回到站姿都退出姿势空间，能播放坐姿，能像 Height 滑块那样抬高并移动视角，也能锁住髋部、中途抢走视角。真实模型常有这种工具，没有它时，检查会漏掉「站起来后视角丢失」这类问题。
 
-也可以不开窗口，一条命令跑完上面三步，先桌面后 VR 半身。桌面的结果在 `probe-desktop.txt`，VR 的在 `probe.txt`。退出码 0 是通过，1 是失败，2 是没跑起来。**不要加 `-quit`**，它会自己退出：
+VR 的检查还会在头显被调低、差一点站直、点头、蹲着、走路、坐姿和抬高的坐姿里换鞋，然后核对视角该等的时候有没有等、站直后有没有补上、髋部归还了没有。
+
+模拟器移动视角时不看头显在哪里，VRChat 很可能会看。所以检查另外按[决策记录里的推断](decisions.md#212-vr-改成-height-式的跟随)算一份视角（`headset` 一列），两份都对才算通过。
+
+固定步骤抓不到时间上碰巧的问题。改了 `Raise.cs` 之后，再跑一次随机事件：连续 8 轮，每轮乱按 5 秒（换鞋、蹲、走、坐、姿势工具、开关、追踪模式），停下 3.5 秒后核对。随机数种子固定，可以重现。
+
+也可以不开窗口，一条命令跑完上面三步，先桌面后 VR 半身。桌面的结果在 `probe-desktop.txt`，VR 的在 `probe.txt`。退出码 0 是通过，1 是失败，2 是没跑起来。加 `-shoeProbe desktop`、`vr`、`storm`（随机事件，VR）或 `storm-desktop` 只跑一种，可以在几份项目副本里同时跑，每种约 1.5～2.5 分钟。**不要加 `-quit`**，它会自己退出：
 
 ```
 Unity.exe -batchmode -projectPath <项目> -executeMethod ShoeHeightSync.Dev.Batch.Probe -logFile probe.log
@@ -141,8 +160,10 @@ ShoeHeightSync.Dev.PlayProbe.Run("模型物体名", "换装参数名", false, (0
 `Run` 的第三个参数是是否模拟 VR 半身。真实模型两种都要跑。输出中：
 
 - `hips`、`view`：身体和视角比主鞋高多少。`mirror` 是镜像副本的高度。
-- `moves` 是观察到的视角位置变化次数，`sets` 是从未持有视角变为持有的次数。桌面切换姿势允许释放并重新采样；VR 只改变头显高度时两者应为 0。
+- `moves` 是观察到的视角位置变化次数，`sets` 是从未持有视角变为持有的次数。VR 换一次鞋 `moves` 约为 8，因为视角是跟着身体连续移动的。桌面切换姿势允许释放并重新采样；VR 只改变头显高度时两者应为 0。
 - `dip`：身体超出新旧高度范围多少，也就是抖动。`turn`：姿势转了多少度。两个都应该是 0。
+- `headset`：站直时，按推断算出的视角偏差，不能超过鞋高差。没有数字表示这一步不判断。
+- 失败的步骤上方会打印这一步里各参数的变化时间线。
 - `lowest`：过程中身体最低的位置，站着时低于 -100 会判为 `FELL`，也就是塌到地面了。
 - 日志中的 `idle animation` 是站立待机动画里眼睛的位置和视角球的差。其他鞋的视角以动画里的头为准，所以会带上这个差，见[决策记录](decisions.md#21-换鞋不再摆姿势)。
 
@@ -170,6 +191,8 @@ gh release create v2.2.0 dist/ShoeHeightSync-2.2.0.unitypackage --title "v2.2.0"
 | 想改 | 看这里 |
 |---|---|
 | 换鞋时升降的快慢 | `Raise.cs` 的 `Blend`，以及 `BuildPass.cs` 的候选稳定计时 |
+| VR 什么时候可以移动视角 | `Raise.cs` 的 `StillLayers`、`ViewLayer` 开头的 `Upright`，以及 `Upstanding`、`SettleSeconds` 等常数 |
+| 识别其他工具的坐姿、躺姿 | `Raise.cs` 的 `WatchPoses` 和 `IsLow` |
 | 桌面姿势判断 | `Raise.cs` 的 `DesktopSignals` 和 `Request`，只用于桌面重采样 |
 | 有的鞋识别不到 | `Footwear.cs` 的 `ShoeName`、`LegwearName` 正则，以及 `Scan` |
 | 鞋底高度测得不准 | `Footwear.cs` 的 `SoleY`：只取脚骨权重过半、并且在脚附近的顶点 |
@@ -182,8 +205,17 @@ gh release create v2.2.0 dist/ShoeHeightSync-2.2.0.unitypackage --title "v2.2.0"
 
 按重要性排列。
 
-1. **2.1.2 的客户端实测**。尤其需要确认：
-   - 换鞋时视角是否平滑跟上
+1. **2.1.2 的客户端实测**。先确认整个 VR 方案依赖的推断，30 秒就够，不需要本插件：VR 半身，用姿势工具的一个坐姿或蹲姿，Height 大于 0；用 OVRAS 把自己调高约 20 cm，视角会跟着升高；再轻轻动一下 Height。
+   - 视角跳回约 20 cm：推断成立，进入姿势空间时头显被当成姿势的头部
+   - 视角只按 Height 变化：推断不成立，「站直才移动」可以放宽
+
+   然后用本插件确认：
+   - 换鞋时视角是否平滑跟上，膝盖有没有弯
+   - 蹲着换鞋、头显被 OVRAS 调低时换鞋，站直后视角是否补上，调好的高度有没有被清掉。调到比站立更高时换鞋会怎样（预计会被清掉，`Upright` 认不出来）
+   - 正常站着时，平时的 `Upright` 够不够高，薄底鞋的视角能不能跟上（调试菜单里能看到这个参数）
+   - 用姿势工具的 Height 抬高后换鞋，视角是否一起变化
+   - 睡眠、姿势工具锁住髋部或脚时换鞋，锁定会不会松开
+   - 切换坐姿/站姿游玩、缩放模型之后，视角是否还在
    - SteamVR 切换坐姿/站姿、OVR 调整高度后是否还会来回升降
    - 蹲下、趴下再站起来，视角是否保持
    - 远端玩家看到的脚是否贴地

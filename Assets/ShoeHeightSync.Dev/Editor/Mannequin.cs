@@ -122,27 +122,105 @@ namespace ShoeHeightSync.Dev
             AssetDatabase.SaveAssets();
         }
 
+        /// <summary>Parameters of the simulated pose tool: 1 = sit on a chair, and how far the pose is lifted off the ground (1 = half a metre or so).</summary>
+        public const string Pose = "PoseTool/Pose", PoseHeight = "PoseTool/Height";
+        /// <summary>Two more switches of it: hold the hips and feet where the animation has them while standing, like the anchors of sleep tools, and take the viewpoint without saying anything about the hips.</summary>
+        public const string Hold = "PoseTool/Hold", Grab = "PoseTool/Grab";
+
         /// <summary>
-        /// Stands in for the pose changing tools many avatars have: they leave pose space on every return to standing, also when they had not moved the viewpoint.
-        /// The shoes must keep theirs. Without this the mannequin passes while real avatars fail.
+        /// Stands in for the pose changing tools many avatars have. Without it the mannequin passes while real avatars fail.
+        /// They leave pose space on every return to standing, also when they had not moved the viewpoint: the shoes must keep theirs.
+        /// And they play a pose of their own over the standing one, whatever the height of the headset. In VR they move the viewpoint only when their height slider is up.
         /// </summary>
         static void PoseTool(Transform root)
         {
-            var path = Folder + "/PoseTool.controller";
-            AssetDatabase.DeleteAsset(path);
-            var controller = AnimatorController.CreateAnimatorControllerAtPath(path);
-            controller.AddParameter("Upright", UnityEngine.AnimatorControllerParameterType.Float);
-            var machine = controller.layers[0].stateMachine;
+            AnimatorController New(string name)
+            {
+                var path = $"{Folder}/{name}.controller";
+                AssetDatabase.DeleteAsset(path);
+                return AnimatorController.CreateAnimatorControllerAtPath(path);
+            }
+            void Go(AnimatorState from, AnimatorState to, float blend, params (string name, AnimatorConditionMode mode, float value)[] when)
+            {
+                var t = from.AddTransition(to); t.hasExitTime = false; t.duration = blend;
+                foreach (var (name, mode, value) in when) t.AddCondition(mode, value, name);
+            }
+            void Merge(AnimatorController controller, VRCAvatarDescriptor.AnimLayerType type)
+            {
+                var merge = Child(root, "Pose tool " + type).AddComponent<ModularAvatarMergeAnimator>();
+                merge.animator = controller; merge.layerType = type; merge.pathMode = MergeAnimatorPathMode.Absolute; merge.matchAvatarWriteDefaults = true;
+            }
+
+            var leaving = New("PoseTool");
+            leaving.AddParameter("Upright", UnityEngine.AnimatorControllerParameterType.Float);
+            var machine = leaving.layers[0].stateMachine;
             AnimatorState up = machine.AddState("Back to standing"), down = machine.AddState("Down");
             up.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = false;
-            foreach (var (from, to, mode) in new[] { (up, down, AnimatorConditionMode.Less), (down, up, AnimatorConditionMode.Greater) })
+            Go(up, down, 0, ("Upright", AnimatorConditionMode.Less, 0.8f)); Go(down, up, 0, ("Upright", AnimatorConditionMode.Greater, 0.8f));
+
+            var posing = New("PoseToolBase");
+            posing.AddParameter(Pose, UnityEngine.AnimatorControllerParameterType.Int); posing.AddParameter(PoseHeight, UnityEngine.AnimatorControllerParameterType.Float);
+            AnimationClip Chair(string name, float y)
             {
-                var t = from.AddTransition(to); t.hasExitTime = false; t.duration = 0;
-                t.AddCondition(mode, 0.8f, "Upright");
+                var clip = new AnimationClip { name = name };
+                foreach (var (key, value) in new[] { ("RootT.x", 0f), ("RootT.y", y), ("RootT.z", 0f), ("RootQ.x", 0f), ("RootQ.y", 0f), ("RootQ.z", 0f), ("RootQ.w", 1f),
+                    ("Left Upper Leg Front-Back", -0.8f), ("Right Upper Leg Front-Back", -0.8f), ("Left Lower Leg Stretch", -0.4f), ("Right Lower Leg Stretch", -0.4f) })
+                    clip.SetCurve("", typeof(Animator), key, AnimationCurve.Constant(0, 1, value));
+                var s = AnimationUtility.GetAnimationClipSettings(clip);
+                s.loopTime = s.loopBlendOrientation = s.loopBlendPositionY = s.loopBlendPositionXZ = s.keepOriginalOrientation = s.keepOriginalPositionY = s.keepOriginalPositionXZ = true;
+                AnimationUtility.SetAnimationClipSettings(clip, s);
+                AssetDatabase.AddObjectToAsset(clip, posing);
+                return clip;
             }
+            var pose = posing.layers[0].stateMachine;
+            var layers = posing.layers; layers[0].defaultWeight = 1; posing.layers = layers;
+            AnimationClip Wait(string name, float seconds)
+            {
+                var clip = new AnimationClip { name = name };
+                clip.SetCurve("Nothing", typeof(GameObject), "m_IsActive", AnimationCurve.Constant(0, seconds, 1)); AssetDatabase.AddObjectToAsset(clip, posing);
+                return clip;
+            }
+            AnimatorState none = pose.AddState("No pose"), sit = pose.AddState("Chair");
+            none.motion = Wait("Empty", 1); // without any clip the layer would put the body on the floor
+            var tree = new BlendTree { name = "Chair height", blendParameter = PoseHeight, useAutomaticThresholds = false };
+            tree.AddChild(Chair("Chair", 0.62f), 0); tree.AddChild(Chair("Chair lifted", 1.12f), 1);
+            AssetDatabase.AddObjectToAsset(tree, posing);
+            sit.motion = tree;
+            Go(none, sit, 0.3f, (Pose, AnimatorConditionMode.Equals, 1)); Go(sit, none, 0.3f, (Pose, AnimatorConditionMode.NotEqual, 1));
+
+            posing.AddLayer("Pose tool view");
+            var view = posing.layers[1].stateMachine;
+            AnimatorState own = view.AddState("Default view"), settle = view.AddState("Pose blends in"), taken = view.AddState("Viewpoint in the pose");
+            own.motion = taken.motion = none.motion; settle.motion = Wait("Wait", 0.4f);
+            own.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = false;
+            taken.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = true;
+            Go(own, settle, 0, (Pose, AnimatorConditionMode.Equals, 1), (PoseHeight, AnimatorConditionMode.Greater, 0.01f));
+            var settled = settle.AddTransition(taken); settled.hasExitTime = true; settled.exitTime = 1; settled.duration = 0;
+            Go(taken, own, 0, (Pose, AnimatorConditionMode.NotEqual, 1)); Go(taken, own, 0, (PoseHeight, AnimatorConditionMode.Less, 0.01f));
+
+            foreach (var name in new[] { Hold, Grab }) posing.AddParameter(name, UnityEngine.AnimatorControllerParameterType.Bool);
+            (AnimatorState off, AnimatorState on) Switch(string name)
+            {
+                posing.AddLayer(name);
+                var m = posing.layers.Last().stateMachine;
+                AnimatorState off = m.AddState(name + " off"), on = m.AddState(name + " on");
+                off.motion = on.motion = none.motion;
+                Go(off, on, 0, (name, AnimatorConditionMode.If, 0)); Go(on, off, 0, (name, AnimatorConditionMode.IfNot, 0));
+                return (off, on);
+            }
+            var (free, held) = Switch(Hold);
+            foreach (var (state, to) in new[] { (free, VRC.SDKBase.VRC_AnimatorTrackingControl.TrackingType.Tracking), (held, VRC.SDKBase.VRC_AnimatorTrackingControl.TrackingType.Animation) })
+            {
+                var control = state.AddStateMachineBehaviour<VRCAnimatorTrackingControl>();
+                control.trackingHip = control.trackingLeftFoot = control.trackingRightFoot = to;
+            }
+            var (left, grabbed) = Switch(Grab);
+            left.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = false;
+            grabbed.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = true;
+
             AssetDatabase.SaveAssets();
-            var merge = Child(root, "Pose tool").AddComponent<ModularAvatarMergeAnimator>();
-            merge.animator = controller; merge.layerType = VRCAvatarDescriptor.AnimLayerType.FX; merge.pathMode = MergeAnimatorPathMode.Absolute; merge.matchAvatarWriteDefaults = true;
+            Merge(leaving, VRCAvatarDescriptor.AnimLayerType.FX);
+            Merge(posing, VRCAvatarDescriptor.AnimLayerType.Base);
         }
 
         static Vector3 V(float x, float y, float z) => new Vector3(x, y, z);

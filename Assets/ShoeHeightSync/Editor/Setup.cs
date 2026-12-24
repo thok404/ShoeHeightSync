@@ -114,7 +114,7 @@ namespace ShoeHeightSync
                 }
                 if (cfg.mainChosen) return;
                 var outfit = OutfitState.For(feet.root, null);
-                var worn = cfg.shoes.Where(s => s.use && s.IsOn(feet.root) && s.Drop > Footwear.MinAdjust && outfit.IsActive(s.Trigger.transform)).OrderByDescending(s => s.Drop).FirstOrDefault();
+                var worn = cfg.shoes.Where(s => s.use && s.IsOn(feet.root) && s.Drop > Footwear.MinAdjust && outfit.IsActive(s.Trigger.transform) && (s.trigger || s.mesh.enabled)).OrderByDescending(s => s.Drop).FirstOrDefault();
                 cfg.main = worn?.mesh;
                 cfg.mainChosen = cfg.shoes.Count > 0;
             });
