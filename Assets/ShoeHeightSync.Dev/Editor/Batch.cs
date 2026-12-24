@@ -10,13 +10,15 @@ using VRC.SDK3.Avatars.Components;
 namespace ShoeHeightSync.Dev
 {
     /// <summary>
-    /// The Play mode check without a window, for scripts and agents. Do not add -quit; it ends by itself with exit code 0 (pass), 1 (fail) or 2 (never got to run).
+    /// The Play mode check without a window, for scripts and agents: first on the desktop, then in VR with headset and controllers. Do not add -quit; it ends by itself with exit code 0 (pass), 1 (fail) or 2 (never got to run).
     /// <code>Unity.exe -batchmode -projectPath PROJECT -executeMethod ShoeHeightSync.Dev.Batch.Probe -logFile probe.log</code>
     /// </summary>
     public static class Batch
     {
         const string Running = "ShoeHeightSync.Dev.Batch";
         const double Patience = 300;
+        /// <summary>The report of the desktop run. The one of the VR run stays in <see cref="PlayProbe.Result"/>.</summary>
+        public const string Desktop = "Library/ShoeHeightSync/probe-desktop.txt";
 
         public static void Probe()
         {
@@ -36,7 +38,7 @@ namespace ShoeHeightSync.Dev
         {
             if (!SessionState.GetBool(Running, false)) return;
             double start = EditorApplication.timeSinceStartup;
-            bool started = false;
+            bool started = false, vr = false, failed = false;
             void Wait()
             {
                 if (EditorApplication.timeSinceStartup - start > Patience) { Debug.LogError("[ShoeHeightSync probe] gave up waiting"); End(2); return; }
@@ -47,11 +49,15 @@ namespace ShoeHeightSync.Dev
                     var me = Object.FindObjectsOfType<LyumaAv3Runtime>().FirstOrDefault(r => r.name == Mannequin.Name);
                     if (!me || !me.IntToIndex.ContainsKey(Raise.Level) || Time.time < 3) return;
                     started = true;
-                    PlayProbe.RunOnMannequin();
+                    PlayProbe.RunOnMannequin(vr);
                     return;
                 }
                 var text = File.ReadAllText(PlayProbe.Result);
-                if (text.Contains("PASS")) End(0); else if (text.Contains("FAIL")) End(1);
+                if (!text.Contains("PASS") && !text.Contains("FAIL")) return;
+                failed |= text.Contains("FAIL");
+                if (vr) { End(failed ? 1 : 0); return; }
+                File.Copy(PlayProbe.Result, Desktop, true);
+                vr = true; started = false;
             }
             void End(int code) { EditorApplication.update -= Wait; SessionState.EraseBool(Running); EditorApplication.Exit(code); }
             EditorApplication.update += Wait;

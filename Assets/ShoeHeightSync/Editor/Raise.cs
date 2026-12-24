@@ -50,7 +50,7 @@ namespace ShoeHeightSync
     internal static class Raise
     {
         const string P = BuildPass.Param;
-        public const string Level = P + "/Level", Busy = P + "/Busy", Lost = P + "/Lost";
+        public const string Level = P + "/Level", Busy = P + "/Busy";
         const string Applied = P + "/ViewLevel", Clock = P + "/Clock", Own = P + "/ViewOwned";
         const float Blend = .18f;
         public static VRCAvatarParameterDriver Drive(bool localOnly, params VRC_AvatarParameterDriver.Parameter[] what)
@@ -69,17 +69,9 @@ namespace ShoeHeightSync
         {
             if (!asc.ControllerContext.Controllers.TryGetValue(VRCAvatarDescriptor.AnimLayerType.Base, out var c) || c == null) return Ui.BaseError;
             foreach (var (name, type) in new[] { ("IsLocal", Type.Bool), ("Seated", Type.Bool), ("InStation", Type.Bool), ("AFK", Type.Bool),
-                ("VRCEmote", Type.Int), (Level, Type.Int), (Busy, Type.Bool), (Lost, Type.Bool), (Applied, Type.Int), (Own, Type.Bool), (Clock, Type.Float) }) c.Declare(name, type);
+                ("VRCEmote", Type.Int), (Level, Type.Int), (Busy, Type.Bool), (Applied, Type.Int), (Own, Type.Bool), (Clock, Type.Float) }) c.Declare(name, type);
             if (c.Parameters[Level].type != Type.Int || c.Parameters[Applied].type != Type.Int) return Ui.TypeError;
-            // Watch pre-existing pose-space behaviours before adding our own. Never run a second copy of their motions.
-            foreach (var pair in asc.ControllerContext.Controllers.Where(p => p.Key is VRCAvatarDescriptor.AnimLayerType).ToList())
-                foreach (var state in pair.Value.Layers.Where(l => l.StateMachine != null).SelectMany(l => l.StateMachine.AllStates()).Distinct())
-                {
-                    var last = state.Behaviours.OfType<VRCAnimatorTemporaryPoseSpace>().LastOrDefault();
-                    if (!last) continue;
-                    pair.Value.Declare(Busy, Type.Bool); pair.Value.Declare(Lost, Type.Bool);
-                    state.Behaviours = state.Behaviours.Add(last.enterPoseSpace ? Drive(true, Set(Busy, 1)) : Drive(true, Set(Busy, 0), Set(Lost, 1)));
-                }
+            WatchOthers(asc); // before adding our own
             float unit = 1 / (animator.humanScale * animator.transform.lossyScale.y);
             var locomotion = c.Layers.FirstOrDefault(l => l.SyncedLayerIndex < 0 && l.StateMachine != null);
             if (locomotion == null) return Ui.LayerError;
@@ -96,6 +88,25 @@ namespace ShoeHeightSync
             var poses = DesktopSignals(c, locomotion);
             ViewLayer(c, offsets.Count, poses);
             return null;
+        }
+        /// <summary>
+        /// Sitting and posing tools use the same pose space. Learn when they take it and when they are done with it.
+        /// Many of them also leave it whenever the avatar is back in a plain standing pose, whether they had moved the viewpoint or not.
+        /// That would drop the viewpoint of the shoes after every crouch in VR, so leaving is left to our own layer, which does it when they had.
+        /// Seats always move the viewpoint, so the sitting layer keeps its own.
+        /// </summary>
+        static void WatchOthers(AnimatorServicesContext asc)
+        {
+            foreach (var pair in asc.ControllerContext.Controllers.Where(p => p.Key is VRCAvatarDescriptor.AnimLayerType).ToList())
+                foreach (var state in pair.Value.Layers.Where(l => l.StateMachine != null).SelectMany(l => l.StateMachine.AllStates()).Distinct())
+                {
+                    var last = state.Behaviours.OfType<VRCAnimatorTemporaryPoseSpace>().LastOrDefault();
+                    if (!last) continue;
+                    pair.Value.Declare(Busy, Type.Bool);
+                    if (!last.enterPoseSpace && !Equals(pair.Key, VRCAvatarDescriptor.AnimLayerType.Sitting))
+                        state.Behaviours = state.Behaviours.RemoveAll(b => b is VRCAnimatorTemporaryPoseSpace);
+                    state.Behaviours = state.Behaviours.Add(Drive(true, Set(Busy, last.enterPoseSpace ? 1 : 0)));
+                }
         }
         static VirtualLayer Layer(VirtualAnimatorController c, string name)
         {
@@ -145,14 +156,14 @@ namespace ShoeHeightSync
             var boot = State("Loading", 1.5f);
             var watch = State("Watch height", 1);
             var yieldToTool = State("External pose", 1, Drive(true, Set(Own, 0), Set(Applied, 0)));
-            // A bare external Exit is not a request to seize the camera again. Remember the last level.
-            var forget = State("External exit", .05f, Drive(true, Set(Own, 0), Set(Lost, 0)));
-            var clear = State("Release owned view", .06f, PoseSpace(false), Drive(true, Set(Own, 0), Set(Applied, 0)));
-            var zero = State("No view", .04f, Drive(true, Set(Applied, 0)));
+            // Also leaves pose space for a tool that has finished, see WatchOthers. The shoes then get their viewpoint back from here.
+            var clear = State("Release view", .06f, PoseSpace(false), Drive(true, Set(Own, 0), Set(Applied, 0)));
             machine.DefaultState = boot;
-            boot.Transitions = ImmutableList.Create(When.After(watch, 1));
-            yieldToTool.Transitions = ImmutableList.Create(When.To(forget, 0, c.Is(Busy, false)));
-            foreach (var s in new[] { clear, zero, forget }) s.Transitions = ImmutableList.Create(When.After(watch, 1));
+            // A tool may have come and gone while loading, so start by clearing.
+            var loaded = When.After(clear, 1); loaded.Conditions = ImmutableList.Create(c.Is("IsLocal", true));
+            boot.Transitions = ImmutableList.Create(When.To(yieldToTool, 0, c.Is("IsLocal", true), c.Is(Busy, true)), loaded);
+            yieldToTool.Transitions = ImmutableList.Create(When.To(clear, 0, c.Is(Busy, false), c.Is("Seated", false), c.Is("InStation", false)));
+            clear.Transitions = ImmutableList.Create(When.After(watch, 1));
             var ready = new[] { c.Is("IsLocal", true), c.Is("Seated", false), c.Is("InStation", false), c.Is("AFK", false), c.Is("VRCEmote", false) };
             var blocked = new[] { c.Is("IsLocal", false), c.Is("Seated", true), c.Is("InStation", true), c.Is("AFK", true), c.Is("VRCEmote", true) };
             if (poses.Length != 0)
@@ -164,7 +175,7 @@ namespace ShoeHeightSync
                     Drive(true, Set(Own, 0), Set(Applied, 0), Set(Seen, 0)));
                 native.Transitions = ImmutableList.Create(When.After(watch, 1));
                 var exit = ImmutableList.CreateBuilder<VirtualStateTransition>();
-                var ours = ready.Concat(new[] { c.Is("VRMode", false), c.Is(Own, true), c.Is(Busy, false), c.Is(Lost, false) });
+                var ours = ready.Concat(new[] { c.Is("VRMode", false), c.Is(Own, true), c.Is(Busy, false) });
                 for (int p = 0; p < poses.Length; p++)
                 {
                     var other = ours.Append(Index(Seen, p + 1, false));
@@ -174,20 +185,14 @@ namespace ShoeHeightSync
             }
             var pick = ImmutableList.CreateBuilder<VirtualStateTransition>();
             pick.Add(When.To(yieldToTool, 0, c.Is("IsLocal", true), c.Is(Busy, true)));
-            pick.Add(When.To(forget, 0, c.Is("IsLocal", true), c.Is(Lost, true)));
             for (var i = 0; i < levels; i++)
             {
                 var wait = State("Settle " + i, Blend + .09f);
                 pick.Add(When.To(wait, 0, ready.Append(Index(Level, i)).Append(Index(Applied, i, false)).ToArray()));
                 var tests = ImmutableList.CreateBuilder<VirtualStateTransition>();
                 tests.Add(When.To(yieldToTool, 0, c.Is(Busy, true)));
-                tests.Add(When.To(forget, 0, c.Is(Lost, true)));
                 foreach (var stop in blocked.Append(Index(Level, i, false))) tests.Add(When.To(watch, 0, stop));
-                if (i == 0)
-                {
-                    var release = When.After(clear, 1); release.Conditions = ImmutableList.Create(c.Is(Own, true));
-                    tests.Add(release); tests.Add(When.After(zero, 1));
-                }
+                if (i == 0) tests.Add(When.After(clear, 1));
                 else
                 {
                     var capture = State("Sample " + i, .04f, PoseSpace(true), Drive(true, Set(Applied, i), Set(Own, 1)));
@@ -211,7 +216,7 @@ namespace ShoeHeightSync
                             // Validate again after the blend. A second input, an outfit change, a station
                             // or another tool can invalidate the candidate without ever sampling it.
                             var valid = ready.Concat(target).Concat(new[] { c.Is("VRMode", false),
-                                c.Is(Busy, false), c.Is(Lost, false), Index(Level, i) });
+                                c.Is(Busy, false), Index(Level, i) });
                             // One more Animator evaluation instead of a fixed settling delay.
                             stable.Transitions = ImmutableList.Create(When.To(take, 0, valid.ToArray()), When.After(route, .001f));
                         }

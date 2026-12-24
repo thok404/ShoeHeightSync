@@ -72,7 +72,7 @@ namespace ShoeHeightSync
                 }
                 // Local parameters bridge the FX and Base controllers without using sync bits.
                 if (!cfg.TryGetComponent(out ModularAvatarParameters p)) p = cfg.gameObject.AddComponent<ModularAvatarParameters>();
-                foreach (var (name, type) in new[] { (Raise.Level, ParameterSyncType.Int), (Raise.Busy, ParameterSyncType.Bool), (Raise.Lost, ParameterSyncType.Bool) })
+                foreach (var (name, type) in new[] { (Raise.Level, ParameterSyncType.Int), (Raise.Busy, ParameterSyncType.Bool) })
                     p.parameters.Add(new ParameterConfig { nameOrPrefix = name, remapTo = "", syncType = type, localOnly = true, saved = false });
             }
             catch (InvalidOperationException e) { Report(ErrorSeverity.NonFatal, e.Message, cfg); }

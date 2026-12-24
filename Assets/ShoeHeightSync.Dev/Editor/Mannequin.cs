@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using nadena.dev.modular_avatar.core;
 using UnityEditor;
+using UnityEditor.Animations;
 using UnityEngine;
 using VRC.SDK3.Avatars.Components;
 using VRC.SDK3.Avatars.ScriptableObjects;
@@ -107,7 +108,7 @@ namespace ShoeHeightSync.Dev
                 item.gameObject.AddComponent<ModularAvatarObjectToggle>().Objects = new List<ToggledObject> { new ToggledObject { Object = new AvatarObjectReference(worn), Active = true } };
             }
 
-            if (saved) Save(made);
+            if (saved) { Save(made); PoseTool(root.transform); }
             return root;
         }
 
@@ -119,6 +120,29 @@ namespace ShoeHeightSync.Dev
             AssetDatabase.CreateAsset(made[0], path);
             foreach (var o in made.Skip(1)) AssetDatabase.AddObjectToAsset(o, path);
             AssetDatabase.SaveAssets();
+        }
+
+        /// <summary>
+        /// Stands in for the pose changing tools many avatars have: they leave pose space on every return to standing, also when they had not moved the viewpoint.
+        /// The shoes must keep theirs. Without this the mannequin passes while real avatars fail.
+        /// </summary>
+        static void PoseTool(Transform root)
+        {
+            var path = Folder + "/PoseTool.controller";
+            AssetDatabase.DeleteAsset(path);
+            var controller = AnimatorController.CreateAnimatorControllerAtPath(path);
+            controller.AddParameter("Upright", UnityEngine.AnimatorControllerParameterType.Float);
+            var machine = controller.layers[0].stateMachine;
+            AnimatorState up = machine.AddState("Back to standing"), down = machine.AddState("Down");
+            up.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = false;
+            foreach (var (from, to, mode) in new[] { (up, down, AnimatorConditionMode.Less), (down, up, AnimatorConditionMode.Greater) })
+            {
+                var t = from.AddTransition(to); t.hasExitTime = false; t.duration = 0;
+                t.AddCondition(mode, 0.8f, "Upright");
+            }
+            AssetDatabase.SaveAssets();
+            var merge = Child(root, "Pose tool").AddComponent<ModularAvatarMergeAnimator>();
+            merge.animator = controller; merge.layerType = VRCAvatarDescriptor.AnimLayerType.FX; merge.pathMode = MergeAnimatorPathMode.Absolute; merge.matchAvatarWriteDefaults = true;
         }
 
         static Vector3 V(float x, float y, float z) => new Vector3(x, y, z);

@@ -174,7 +174,7 @@ namespace ShoeHeightSync.Tests
         {
             Scanned(); Build();
             var ours = avatar.expressionParameters.parameters.Where(p => p.name.StartsWith(BuildPass.Param)).ToDictionary(p => p.name, p => p.networkSynced);
-            Assert.That(ours, Is.EquivalentTo(new Dictionary<string, bool> { { BuildPass.Param, true }, { Raise.Level, false }, { Raise.Busy, false }, { Raise.Lost, false } }));
+            Assert.That(ours, Is.EquivalentTo(new Dictionary<string, bool> { { BuildPass.Param, true }, { Raise.Level, false }, { Raise.Busy, false } }));
         }
 
         [Test] public void Every_level_moves_the_body_by_exactly_its_offset()
@@ -278,10 +278,10 @@ namespace ShoeHeightSync.Tests
             var states = Controller(Kind.FX).layers.SelectMany(l => l.stateMachine.states).Select(s => s.state).ToList();
             string Sets(string state) => string.Join(",", states.Single(s => s.name == state).behaviours.OfType<VRCAvatarParameterDriver>().SelectMany(b => b.parameters).Select(p => p.name.Split('/')[1] + p.value));
             Assert.That(Sets("Lie down"), Is.EqualTo("Busy1"));
-            Assert.That(Sets("Get up"), Is.EqualTo("Busy0,Lost1"));
+            Assert.That(Sets("Get up"), Is.EqualTo("Busy0"));
             bool Moves(string state) => states.Single(s => s.name == state).behaviours.OfType<VRCAnimatorTemporaryPoseSpace>().Any();
             Assert.That(Moves("Lie down"), Is.True);
-            Assert.That(Moves("Get up"), Is.True, "leave the external exit behaviour intact");
+            Assert.That(Moves("Get up"), Is.False, "clearing is left to the View layer, which keeps the viewpoint of the shoes if the tool had not moved it");
         }
 
         [Test] public void Without_a_main_shoe_the_view_ball_stays()

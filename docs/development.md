@@ -47,7 +47,7 @@ tools/pack.py                     不开 Unity 就能打出 .unitypackage
 flowchart TD
   A["Resolving 阶段，在 Modular Avatar 之前<br/>BuildPass.Verify"] --> B["和场景里的设置比对，有变化就提醒"]
   B --> C["StandOnMainShoe：放一个 MA Floor Adjuster<br/>骨架和视角球抬高到主鞋的高度"]
-  C --> D["登记三个本地参数 Level / Busy / Lost"]
+  C --> D["登记两个本地参数 Level / Busy"]
   D --> E["MA、VRCFury 等处理完换装"]
   E --> F["Optimizing 阶段，在 AAO 之前<br/>BuildPass.Execute"]
   F --> G["Builder.Visibility：找出控制每双鞋显隐的曲线<br/>复制成动画参数"]
@@ -66,12 +66,12 @@ flowchart TD
 |---|---|---|---|
 | `ShoeHeightSync` | Bool，同步 | 菜单 | 总开关 |
 | `/Level` | Int，本地 | FX `ShoeHeight Apply` | 鞋高档位，0 = 主鞋高度 |
-| `/Busy`、`/Lost` | Bool，本地 | 外部姿势空间状态附加的参数驱动 | 其他工具占用 / 已退出 |
+| `/Busy` | Bool，本地 | 其他工具的状态（`WatchOthers` 加的驱动） | 其他工具正占用视角 |
 | `/OnN`、`/ShoeN`、`/Ready`、`/One`、`/Worn`、`/StableShoe` | Float，FX 内部 | 动画曲线 | 可见性和稳定候选 |
 | `/ViewLevel`、`/ViewOwned`、`/Clock` | Base 内部 | `ShoeHeight View` | 本地视角的档位、归属和计时 |
 | `/DesktopSeen`、`/Desktop/*` | Base 内部 | 视角驱动、同步层 | 上一次采样姿势与当前姿势权重 |
 
-`/Level`、`/Busy`、`/Lost` 需要跨控制器传值，只登记为本地参数。
+`/Level`、`/Busy` 需要跨控制器传值，只登记为本地参数。
 
 ## 游戏里的动画层
 
@@ -82,7 +82,7 @@ flowchart TD
 - `ShoeHeight To floor` 和 `ShoeHeight From floor` 同步主动作层，只对根应用相反的旋转，把 `ShoeHeight Body` 的加法位移保持在竖直方向。身体过渡 0.18 秒。
 - `ShoeHeight Desktop weights` 仅在 `Standing`、`Crouching`、`Prone` 各有一个且 `Upright` 为 Float 时生成。只读取权重，不复制原状态行为。
 - `ShoeHeight View` 在本地按档位变化采样头部，既不接管头和髋部追踪，也不写 `Upright`。桌面输入变化时，仅在持有视角且其他工具未占用时释放旧视角。等最终姿势权重超过 0.999，再经过一次 Animator 求值，确认姿势和档位未变后采样。VR 不因姿势变化走此路径。
-- 保留外部工具进入和退出 Temporary Pose Space 的行为，附加本地驱动观察它们。`Busy` 时让出视角，`Lost` 时放弃旧归属，不替其他工具发送退出。
+- 其他工具进入 Temporary Pose Space 时 `Busy` 为 1，本层让出视角。它们的退出动作由 `WatchOthers` 去掉，改由本层的 `Release view` 代做：只有它们确实占用过视角才退出，然后按当前鞋高重新采样。Sitting 控制器保留自己的退出。原因见[决策记录](decisions.md#212-只采样一次其他工具的清除仍由本插件代做)。
 
 ## 不能破坏的规则
 
@@ -91,6 +91,7 @@ flowchart TD
 1. **场景里的模型不能被改动**。只新增 `ShoeHeightSync` 配置及开关；旧名称迁移需要用户主动点击，其他一切只在构建副本里做。
 2. **不要把缩放骨架当成主要做法**。用户用过 1.0 后明确否定了它。
 3. **换鞋不能改变姿势**。不能把 VR 的 `Upright` 波动当成重新采样请求。桌面 C/Z 需要核对最终动作权重。
+   也不能让其他工具的「退出姿势空间」原样生效：很多姿势工具每次回到站姿都会退出一次，鞋子的视角会跟着丢掉。
 4. **加法动画必须带至少一条肌肉曲线**，否则 Unity 忽略它的 `RootT.y`，人物不会升高。现在用的是值为 0 的 `Spine Front-Back`。
 5. **不要在同步层重复原状态行为**，否则其他工具的参数驱动也会重复执行。
 6. **只动画物体开关，不动画约束的权重**。VRChat 的镜子副本不复制约束设置。
@@ -119,9 +120,11 @@ Unity.exe -batchmode -projectPath <项目> -runTests -testPlatform EditMode -ass
 
 1. 创建测试人偶，用工具检测一次鞋子。
 2. 在场景里建一个空物体，加上 `LyumaAv3Emulator` 组件，进入 Play。
-3. 菜单 **Tools → 鞋底高度同步 开发 → 运行模式：逐套换装并记录**。约 1 分钟，结果在 Console 和 `Library/ShoeHeightSync/probe.txt`，最后一行是 `PASS` 或 `FAIL`。
+3. 菜单 **Tools → 鞋底高度同步 开发 → 运行模式：逐套换装并记录**，桌面和 VR 半身各跑一次。每次约 1 分钟，结果在 Console 和 `Library/ShoeHeightSync/probe.txt`，最后一行是 `PASS` 或 `FAIL`。
 
-也可以不开窗口，一条命令跑完上面三步。退出码 0 是通过，1 是失败，2 是没跑起来。**不要加 `-quit`**，它会自己退出：
+测试人偶自带一个模拟的姿势工具：每次回到站姿都退出姿势空间。真实模型常有这种工具，没有它时，检查会漏掉「站起来后视角丢失」这类问题。
+
+也可以不开窗口，一条命令跑完上面三步，先桌面后 VR 半身。桌面的结果在 `probe-desktop.txt`，VR 的在 `probe.txt`。退出码 0 是通过，1 是失败，2 是没跑起来。**不要加 `-quit`**，它会自己退出：
 
 ```
 Unity.exe -batchmode -projectPath <项目> -executeMethod ShoeHeightSync.Dev.Batch.Probe -logFile probe.log
@@ -135,7 +138,7 @@ Unity.exe -batchmode -projectPath <项目> -executeMethod ShoeHeightSync.Dev.Bat
 ShoeHeightSync.Dev.PlayProbe.Run("模型物体名", "换装参数名", false, (0, "主鞋", 0f), (1, "靴子", 15f));
 ```
 
-`Run` 的第三个参数是是否模拟 VR 半身。默认菜单检查桌面；VR 检查请传 `true`。输出中：
+`Run` 的第三个参数是是否模拟 VR 半身。真实模型两种都要跑。输出中：
 
 - `hips`、`view`：身体和视角比主鞋高多少。`mirror` 是镜像副本的高度。
 - `moves` 是观察到的视角位置变化次数，`sets` 是从未持有视角变为持有的次数。桌面切换姿势允许释放并重新采样；VR 只改变头显高度时两者应为 0。

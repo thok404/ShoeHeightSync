@@ -24,10 +24,11 @@ namespace ShoeHeightSync.Dev
         const float Dip = 1;      // mm. How far the body may leave the range between its old and its new height on the way.
         const float Turn = 0.5f;  // degrees. Changing shoes must not change the pose.
 
-        [MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录")]
-        public static void RunOnMannequin() => Run(Mannequin.Name, Mannequin.Outfit, false, Mannequin.Outfits.Select(o => (o.value, o.shoe ?? o.outfit, (float?)(o.mm - Mannequin.Outfits[0].mm))).ToArray());
+        [MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录（桌面）")] static void Desktop() => RunOnMannequin(false);
+        [MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录（VR 半身）")] static void HalfBody() => RunOnMannequin(true);
+        public static void RunOnMannequin(bool vr) => Run(Mannequin.Name, Mannequin.Outfit, vr, Mannequin.Outfits.Select(o => (o.value, o.shoe ?? o.outfit, (float?)(o.mm - Mannequin.Outfits[0].mm))).ToArray());
 
-        [MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录", true)]
+        [MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录（桌面）", true), MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录（VR 半身）", true)]
         static bool CanRun() => EditorApplication.isPlaying;
 
         /// <param name="avatar">Name of the avatar object in the scene.</param>
