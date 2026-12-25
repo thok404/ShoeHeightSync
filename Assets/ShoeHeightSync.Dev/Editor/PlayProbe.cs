@@ -8,63 +8,82 @@ using Lyuma.Av3Emulator.Runtime;
 using UnityEditor;
 using UnityEngine;
 using VRC.SDK3.Avatars.Components;
+using Hold = VRC.SDKBase.VRC_AnimatorTrackingControl.TrackingType;
+using Tracking = Lyuma.Av3Emulator.Runtime.LyumaAv3Runtime.TrackingTypeIndex;
 
 namespace ShoeHeightSync.Dev
 {
     /// <summary>
     /// Changes outfits in Play mode with the Av3 Emulator and writes down what happened. This is the only check that runs the parameter drivers,
     /// tracking controls and pose space together, so run it after every change to Raise.cs.
-    /// It cannot replace VRChat itself: the emulator has no IK. It also puts the viewpoint at the head of the animation wherever the headset is, while VRChat
-    /// seems to take the headset for that head, see docs/decisions.md. So the check keeps a second account of where the viewpoint would be then, and both have to be right.
+    /// Every step asks the same few things: is the body as high as the shoes are, is the viewpoint at the head one sees, are the hips free again, and was it done at once.
+    /// It cannot replace VRChat itself: the emulator has no IK, and it puts the viewpoint at the head of the animation wherever the headset is, while VRChat
+    /// seems to take the headset for that head, see docs/decisions.md. So in VR the check goes on from there itself and moves the viewpoint with the headset.
+    /// Nobody knows for sure whether Upright then tells the height of the headset in the room or of the viewpoint in the avatar. So in VR everything is done twice, once for each.
     /// </summary>
     public static class PlayProbe
     {
         public const string Result = "Library/ShoeHeightSync/probe.txt";
-        const float Settle = 2;
-        const float Fall = 100;   // mm. More than that is the body falling to the floor.
         const float Dip = 1;      // mm. How far the body may leave the straight way from its old to its new height.
         const float Turn = 0.5f;  // degrees. Changing shoes must not change the pose.
-        /// <summary>Where the viewpoint has to be at the end of a step: at the height of the shoe worn, at that of the main shoe, where it was before, higher together with the body by what the tallest shoe is over the main one, or not judged.</summary>
-        enum Eye { Shoe, Main, Same, Up, Any }
+        const float Risen = 15;   // mm. Somebody who has just got up may still be a little below their full height.
+        const int Many = int.MaxValue;
 
-        /// <summary>A pose tool on the avatar, by its parameters.</summary>
+        /// <summary>Where the viewpoint has to be: at the head one sees, where it was before, or not judged.</summary>
+        enum Eye { Head, Stays, Any }
+
+        /// <summary>A pose tool on the avatar, by its parameters. It may leave pose space whenever it likes.</summary>
         public sealed class Tool
         {
             /// <summary>Plays a sitting pose at the value <see cref="sitting"/>, 0 is off.</summary>
             public string pose; public int sitting = 1;
             /// <summary>The height slider of the pose.</summary>
             public string height;
-            /// <summary>Holds the hips while standing. Null if the tool cannot do that.</summary>
-            public string hold;
-            /// <summary>Takes the viewpoint and leaves the hips alone. Null if the tool cannot do that.</summary>
-            public string grab;
+            /// <summary>It already plays a pose of its own when the wearer only stoops, below 0.8.</summary>
+            public bool stoops;
+        }
+
+        sealed class Step
+        {
+            public string label; public Action act; public float seconds;
+            /// <summary>How high the body has to be over the main shoe at the end, and by how much it has to have risen. Millimetres.</summary>
+            public float? mm, gains;
+            public Eye eye; public float within;
+            /// <summary>How often the viewpoint may be put to the head.</summary>
+            public int loops;
+            /// <summary>Nothing changes but the shoes, so the body may neither bounce nor change its pose.</summary>
+            public bool still;
+            /// <summary>Where the headset moves during the step, 1 = standing upright.</summary>
+            public Func<float, float> headset;
+            public Func<string> also;
         }
 
         [MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录（桌面）")] static void Desktop() => RunOnMannequin(false);
         [MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录（VR 半身）")] static void HalfBody() => RunOnMannequin(true);
-        public static void RunOnMannequin(bool vr, bool storm = false) => Run(Mannequin.Name, Mannequin.Outfit, vr, new Tool { pose = Mannequin.Pose, height = Mannequin.PoseHeight, hold = Mannequin.Hold, grab = Mannequin.Grab }, storm, Mannequin.Outfits.Select(o => (o.value, o.shoe ?? o.outfit, (float?)(o.mm - Mannequin.Outfits[0].mm))).ToArray());
-
         [MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录（桌面）", true), MenuItem("Tools/鞋底高度同步 开发/运行模式：逐套换装并记录（VR 半身）", true)]
         static bool CanRun() => EditorApplication.isPlaying;
 
+        public static void RunOnMannequin(bool vr, int storm = 0, bool poseTool = true) => Run(Mannequin.Name, Mannequin.Outfit, vr,
+            poseTool ? new Tool { pose = Mannequin.Pose, height = Mannequin.PoseHeight } : null, storm, Mannequin.Outfits.Select(o => (o.value, o.shoe ?? o.outfit, (float?)(o.mm - Mannequin.Outfits[0].mm))).ToArray());
+
         /// <param name="avatar">Name of the avatar object in the scene.</param>
         /// <param name="parameter">The Int or Bool parameter that changes outfits.</param>
-        /// <param name="vr">True starts in VR with headset and controllers, false on the desktop. Pose tools behave differently in the two.</param>
-        /// <param name="tool">A pose tool on the avatar. Null skips the steps with it.</param>
-        /// <param name="storm">Instead of the steps, do random things in quick succession, and look whether all is well once it is quiet.</param>
+        /// <param name="vr">True starts in VR with headset and controllers, false on the desktop.</param>
+        /// <param name="tool">A pose tool on the avatar, or null if there is none.</param>
+        /// <param name="storm">If not 0, do random things in quick succession instead of the steps, and look whether all is well once it is quiet. Another number, other things.</param>
         /// <param name="outfits">Value, label, and the expected height over the main shoe in millimetres (null = do not judge). The first one must be the main shoe.</param>
-        public static void Run(string avatar, string parameter, bool vr, params (int value, string label, float? mm)[] outfits) => Run(avatar, parameter, vr, null, false, outfits);
-        public static void Run(string avatar, string parameter, bool vr, Tool tool, bool storm, params (int value, string label, float? mm)[] outfits)
+        public static void Run(string avatar, string parameter, bool vr, params (int value, string label, float? mm)[] outfits) => Run(avatar, parameter, vr, null, 0, outfits);
+        public static void Run(string avatar, string parameter, bool vr, Tool tool, int storm, params (int value, string label, float? mm)[] outfits)
         {
             if (!EditorApplication.isPlaying) throw new InvalidOperationException("先进入 Play。");
             Application.runInBackground = true;
+            Time.captureDeltaTime = 1f / 60; // the same frames every time, and as fast as the computer can
             Directory.CreateDirectory(Path.GetDirectoryName(Result));
             File.WriteAllText(Result, "");
 
             LyumaAv3Runtime me = UnityEngine.Object.FindObjectsOfType<LyumaAv3Runtime>().First(r => r.name == avatar);
             LyumaAv3Runtime Mirror() => UnityEngine.Object.FindObjectsOfType<LyumaAv3Runtime>().FirstOrDefault(r => r.name.StartsWith(avatar) && r.name.Contains("Mirror"));
-            if (vr) { me.VRMode = true; me.TrackingType = LyumaAv3Runtime.TrackingTypeIndex.HeadHands; }
-            bool wobble = false, deep = false; float nod = 0;
+            me.VRMode = vr; me.TrackingType = Tracking.HeadHands; // whatever an earlier run has left
             void Set(string name, float value)
             {
                 if (me.IntToIndex.TryGetValue(name, out int i)) me.Ints[i].value = (int)value;
@@ -72,257 +91,236 @@ namespace ShoeHeightSync.Dev
                 else if (me.BoolToIndex.TryGetValue(name, out i)) me.Bools[i].value = value != 0;
                 else throw new ArgumentException($"模型没有参数 {name}");
             }
-            bool Is(string name) => me.BoolToIndex.TryGetValue(name, out int b) ? me.Bools[b].value : me.FloatToIndex.TryGetValue(name, out b) && me.Floats[b].value > 0.5f;
+            float Get(string name) => me.IntToIndex.TryGetValue(name, out int i) ? me.Ints[i].value : me.FloatToIndex.TryGetValue(name, out i) ? me.Floats[i].value : me.BoolToIndex.TryGetValue(name, out i) && me.Bools[i].value ? 1 : 0;
+
             // The mirror copy has no humanoid avatar in the emulator, so go by the path of the bone.
-            var bone = me.GetComponent<Animator>().GetBoneTransform(HumanBodyBones.Hips);
-            string path = AnimationUtility.CalculateTransformPath(bone, me.transform);
-            float Hips(LyumaAv3Runtime r) => r && r.transform.Find(path) ? (r.transform.Find(path).position.y - r.transform.position.y) * 1000 : float.NaN;
-            float uploaded = me.GetComponent<VRCAvatarDescriptor>().ViewPosition.y;
-            float View() => (me.IKTrackingOutputData.ViewPosition.y - uploaded) * 1000;
-            // Where the viewpoint would be if entering pose space took the headset, wherever it is, for the head of the pose. Every call overwrites the mark.
-            float shift = 0; const float Mark = 77;
-            void Follow()
-            {
-                var v = me.IKTrackingOutputData.ViewPosition;
-                if (v.z == Mark) return;
-                shift = v == me.GetComponent<VRCAvatarDescriptor>().ViewPosition ? 0 : (v.y - me.Upright * uploaded) * 1000;
-                v.z = Mark; me.IKTrackingOutputData.ViewPosition = v;
-            }
-            bool HipsHeld() => me.IKTrackingOutputData.trackingHip == VRC.SDKBase.VRC_AnimatorTrackingControl.TrackingType.Animation;
             var animator = me.GetComponent<Animator>();
+            string path = AnimationUtility.CalculateTransformPath(animator.GetBoneTransform(HumanBodyBones.Hips), me.transform);
+            float Hips(LyumaAv3Runtime r) => r && r.transform.Find(path) ? (r.transform.Find(path).position.y - r.transform.position.y) * 1000 : float.NaN;
             var limbs = new[] { HumanBodyBones.Hips, HumanBodyBones.Spine, HumanBodyBones.Neck, HumanBodyBones.Head, HumanBodyBones.LeftUpperArm, HumanBodyBones.LeftLowerArm, HumanBodyBones.LeftUpperLeg, HumanBodyBones.LeftLowerLeg, HumanBodyBones.LeftFoot }
                 .Select(animator.GetBoneTransform).Where(t => t).ToArray();
-            // How much lower the head is in the idle animation than in the rest pose the view ball was placed in, measured with the main shoe on.
-            float Idle = 0;
-            float Eyes() { var d = me.IKTrackingOutputData; var h = animator.GetBoneTransform(HumanBodyBones.Head); return me.transform.InverseTransformPoint(h.TransformPoint(d.HeadRelativeViewPosition)).y; }
             Quaternion[] Pose() => limbs.Select(t => t.localRotation).ToArray();
 
-            // still: only the shoes change, so nothing but the height may move. moves: how often the viewpoint may go to another height.
-            // hips: whether a tool holds them at the end. half: done once, as soon as the viewpoint is half way.
-            var steps = new List<(string label, float? mm, bool standing, bool still, int moves, Eye eye, bool? hips, Action half, float seconds, Action act)>();
-            void Step(string label, float? mm, bool standing, Action act, bool still = false, int moves = int.MaxValue, Eye eye = Eye.Shoe, bool? hips = null, Action half = null, float seconds = Settle) =>
-                steps.Add((label, mm, standing, still, moves, eye, hips ?? (standing ? false : (bool?)null), half, seconds, act));
+            // Heights of the eyes one sees and of the viewpoint, in millimetres over where the viewpoint was uploaded.
+            var uploaded = me.GetComponent<VRCAvatarDescriptor>().ViewPosition;
+            float Eyes() => (me.transform.InverseTransformPoint(animator.GetBoneTransform(HumanBodyBones.Head).TransformPoint(me.IKTrackingOutputData.HeadRelativeViewPosition)).y - uploaded.y) * 1000;
+            float headset = 1, target = 1, shift = 0; bool byViewpoint = false; const float Mark = 77; // the emulator overwrites the mark whenever somebody enters or leaves pose space
+            void Follow()
+            {
+                headset = vr ? Mathf.MoveTowards(headset, target, 1.25f * Time.deltaTime) : target; // people do not jump
+                var v = me.IKTrackingOutputData.ViewPosition;
+                if (vr && me.TrackingType > Tracking.HeadHands) { shift = 0; v.z = Mark; me.IKTrackingOutputData.ViewPosition = v; } // no pose space there
+                if (v.z != Mark)
+                {
+                    shift = v == uploaded ? 0 : (v.y - (vr ? headset : 1) * uploaded.y) * 1000;
+                    v.z = Mark; me.IKTrackingOutputData.ViewPosition = v;
+                }
+                me.Upright = vr && byViewpoint ? Mathf.Clamp01(headset + shift / 1000 / uploaded.y) : headset;
+            }
+            float Viewpoint() => vr ? (headset - 1) * uploaded.y * 1000 + shift : shift;
+
+            float zero = 0; // height of the hips in the main shoe
+            var steps = new List<Step>();
+            void Do(string label, Action act, float? mm = null, Eye eye = Eye.Head, int loops = 1, float seconds = 2, float within = 3, bool still = false, float? gains = null, Func<float, float> at = null, Func<string> also = null) =>
+                steps.Add(new Step { label = label, act = act, mm = mm, eye = eye, loops = loops, seconds = seconds, within = within, still = still, gains = gains, headset = at, also = also });
+            void Emote(int which) { if (me.IntToIndex.ContainsKey("VRCEmote")) Set("VRCEmote", which); }
+            void Pose_(int value, float height) { Set(tool.height, height); Set(tool.pose, value); }
             bool raging = false; var tracking = me.TrackingType;
-            void Dance(bool on) { if (me.IntToIndex.ContainsKey("VRCEmote")) Set("VRCEmote", on ? 1 : 0); }
             void Calm()
             {
-                raging = false;
-                me.Upright = 1; me.Velocity = Vector3.zero; me.Seated = me.InStation = me.AFK = false; me.Grounded = true; Dance(false);
+                raging = false; Time.captureDeltaTime = 1f / 60;
+                target = 1; me.Velocity = Vector3.zero; me.Seated = me.InStation = me.AFK = false; me.Grounded = true; Emote(0);
                 me.TrackingType = tracking;
                 Set(BuildPass.Param, 1);
-                if (tool != null) foreach (var name in new[] { tool.pose, tool.height, tool.hold, tool.grab }) if (name != null) Set(name, 0);
-            }
-            if (storm)
-            {
-                Step(outfits[0].label, outfits[0].mm, true, () => Set(parameter, outfits[0].value));
-                for (int i = 0; i < 8; i++)
-                {
-                    var o = outfits[1 + i % (outfits.Length - 1)];
-                    Step("storm " + (i + 1), null, false, () => raging = true, eye: Eye.Any, seconds: 5);
-                    Step(o.label, o.mm, false, () => { Calm(); Set(parameter, o.value); }, hips: false, seconds: 3.5f);
-                }
-            }
-            else foreach (var o in outfits) Step(o.label, o.mm, true, () => Set(parameter, o.value), true);
-            if (!storm && outfits.Any(o => o.mm > 0))
-            {
-                var t = outfits.OrderByDescending(o => o.mm ?? 0).First(); // the postures are tried in the tallest shoe
-                Step(t.label + " again", t.mm, true, () => Set(parameter, t.value), true);
-                if (vr)
-                {
-                    // Headset higher or lower than VRChat expects: SteamVR seated/standing, a playspace mover, leaning. The wearer still stands, so nothing may happen.
-                    Step("headset lower", t.mm, true, () => me.Upright = 0.88f, true, 0);
-                    Step("headset up and down", t.mm, true, () => wobble = true, true, 0);
-                    // Leaning or bending the knees: the avatar's own pose tool may switch to a half crouch below 0.8, which is no reason to touch the viewpoint.
-                    Step("bend and stretch", null, false, () => deep = true, false, 0);
-                    Step("headset normal", t.mm, true, () => { wobble = deep = false; me.Upright = 1; }, false, 0);
-                    // Moving the viewpoint now would take the lowered headset for the full height: whatever SteamVR, a playspace mover or the wearer did would be undone.
-                    Step("other shoe, lower", outfits[0].mm, true, () => { me.Upright = 0.88f; Set(parameter, outfits[0].value); }, true);
-                    Step("back, lower", t.mm, true, () => Set(parameter, t.value), true, eye: Eye.Main);
-                    Step("headset normal 2", t.mm, true, () => me.Upright = 1);
-                    // The nearer to upright, the less of that is undone. It must never be more than what the shoes are worth.
-                    float share = (t.mm ?? 0) / 1000 / uploaded;
-                    Step("almost, main shoe", outfits[0].mm, true, () => { me.Upright = 1 - share * 1.15f; Set(parameter, outfits[0].value); }, true);
-                    Step("almost, back", t.mm, true, () => Set(parameter, t.value), true, eye: Eye.Main);
-                    Step("nearly upright", t.mm, true, () => me.Upright = 1 - share * 0.7f, true);
-                    Step("upright", t.mm, true, () => me.Upright = 1, true, 0);
-                    // Bending while the viewpoint moves is worse than bending before, so it must stop, and rather go back than stay somewhere on the way.
-                    Step("sink, main shoe", outfits[0].mm, true, () => Set(parameter, outfits[0].value), true);
-                    Step("sink half way", t.mm, true, () => Set(parameter, t.value), true, eye: Eye.Main, half: () => me.Upright = 1 - share * 1.4f);
-                    Step("upright 2", t.mm, true, () => me.Upright = 1, true);
-                    // Nodding while standing, in and out of what is upright enough: no reason to try again with every nod.
-                    Step("nod, main shoe", outfits[0].mm, true, () => Set(parameter, outfits[0].value), true);
-                    Step("nodding", t.mm, true, () => { nod = share; Set(parameter, t.value); }, true, eye: Eye.Any, seconds: 3);
-                    Step("nodding over", t.mm, true, () => { nod = 0; me.Upright = 1; }, true);
-                    // From one shoe to another that is nearer to the main one: too low for the new shoe, but the viewpoint of the old one is far off.
-                    var near = outfits.Where(o => o.mm != null && Mathf.Abs(o.mm.Value) > 1 && Mathf.Abs(o.mm.Value) + 1 < Mathf.Abs(o.mm.Value - t.mm.Value)).OrderBy(o => Mathf.Abs(o.mm.Value)).FirstOrDefault();
-                    if (near.mm != null)
-                    {
-                        Step("low, nearer shoe", near.mm, true, () => { me.Upright = Mathf.Max(0.955f, 1 - Mathf.Abs(near.mm.Value) / 1000 / uploaded * 1.5f); Set(parameter, near.value); }, true, eye: Eye.Main);
-                        Step("upright 3", near.mm, true, () => me.Upright = 1, true);
-                        Step("walk, tall shoe", t.mm, true, () => Set(parameter, t.value), true);
-                        Step("walk, nearer shoe", null, true, () => { me.Velocity = Vector3.forward * 2; Set(parameter, near.value); }, eye: Eye.Main);
-                        Step("stop, tall shoe", t.mm, true, () => { me.Velocity = Vector3.zero; Set(parameter, t.value); });
-                    }
-                    Step("crouch, main shoe", null, false, () => { me.Upright = 0.5f; Set(parameter, outfits[0].value); }, eye: Eye.Main);
-                    Step("crouch, back", null, false, () => Set(parameter, t.value), eye: Eye.Main);
-                    Step("stand up again", t.mm, true, () => me.Upright = 1);
-                }
-                Step("walk, main shoe", null, true, () => { me.Velocity = Vector3.forward * 2; Set(parameter, outfits[0].value); }, eye: Eye.Main);
-                Step("walk, back", null, true, () => Set(parameter, t.value));
-                Step("stop", t.mm, true, () => me.Velocity = Vector3.zero);
-                if (vr)
-                {
-                    Step("stop short, main", outfits[0].mm, true, () => Set(parameter, outfits[0].value));
-                    Step("stop short, back", null, true, () => Set(parameter, t.value), eye: Eye.Any, half: () => me.Velocity = Vector3.forward * 2);
-                    Step("stop again", t.mm, true, () => me.Velocity = Vector3.zero);
-                }
-                if (vr && tool?.hold != null)
-                {
-                    // Changing shoes must neither wait for the tool nor take the hips from it.
-                    Step("hips held, main", null, true, () => { Set(tool.hold, 1); Set(parameter, outfits[0].value); }, eye: Eye.Main, hips: true);
-                    Step("hips held, back", t.mm, true, () => Set(parameter, t.value), hips: true);
-                    Step("hips let go", t.mm, true, () => Set(tool.hold, 0), false, 0);
-                }
-                if (vr && tool?.grab != null)
-                {
-                    Step("grabbed, main", outfits[0].mm, true, () => Set(parameter, outfits[0].value));
-                    Step("grabbed half way", t.mm, true, () => Set(parameter, t.value), half: () => Set(tool.grab, 1));
-                    Step("grab over", t.mm, true, () => Set(tool.grab, 0));
-                }
-                if (tool?.pose != null)
-                {
-                    string pose = tool.pose, lift = tool.height; int sitting = tool.sitting;
-                    // The headset stays up while the tool plays a sitting pose, and the desktop does not crouch. Its viewpoint is not ours, and the head of the pose is not where the wearer is.
-                    Step("pose", null, false, () => Set(pose, sitting), false, 0, Eye.Same);
-                    Step("pose, main shoe", null, false, () => Set(parameter, outfits[0].value), eye: Eye.Main);
-                    Step("pose, back", null, false, () => Set(parameter, t.value), eye: Eye.Main);
-                    Step("pose off", t.mm, true, () => Set(pose, 0));
-                    // With its height slider up the tool has moved the viewpoint to the pose: other shoes move both together.
-                    Step("pose lifted", null, false, () => { Set(lift, 0.5f); Set(pose, sitting); }, eye: Eye.Any);
-                    Step("lifted, main shoe", null, false, () => Set(parameter, outfits[0].value), eye: Eye.Any);
-                    Step("lifted, back", null, false, () => Set(parameter, t.value), eye: Eye.Up);
-                    Step("pose off again", t.mm, false, () => { Set(pose, 0); Set(lift, 0); });
-                }
-                int stanceMoves = vr ? 0 : 2;
-                // VR keeps its view. Desktop can release and resample once per transition.
-                Step("crouch", null, false, () => me.Upright = 0.5f, false, stanceMoves);
-                Step("stand up", t.mm, true, () => me.Upright = 1, false, stanceMoves);
-                Step("prone", null, false, () => me.Upright = 0.3f, false, stanceMoves);
-                Step("get up", t.mm, true, () => me.Upright = 1, false, stanceMoves);
-                Step("sit", null, false, () => me.Seated = true);
-                Step("leave seat", t.mm, true, () => me.Seated = false);
-                Step("full-body", null, true, eye: Eye.Main, act: () => { me.VRMode = true; me.TrackingType = LyumaAv3Runtime.TrackingTypeIndex.HeadHandsHipFeet; });
-                Step("half-body", t.mm, true, () => me.TrackingType = LyumaAv3Runtime.TrackingTypeIndex.HeadHands);
-                Step("switch off", 0, true, () => Set(BuildPass.Param, 0), true);
-                Step("switch on", t.mm, true, () => Set(BuildPass.Param, 1), true);
+                if (tool != null) Pose_(0, 0);
             }
 
-            var log = new StringBuilder("step                 level  hips mm  mirror  lowest   view mm  headset  moves   sets    dip   turn  verdict\n");
+            var main = outfits[0]; var tall = outfits.OrderByDescending(o => o.mm ?? 0).First(); // the stances are tried in the tallest shoe
+            void Main() => Set(parameter, main.value);
+            void Tall() => Set(parameter, tall.value);
+            if (storm != 0)
+                for (int i = 0; i < 12; i++)
+                {
+                    var o = outfits[1 + i % (outfits.Length - 1)]; bool other = i % 2 == 1;
+                    Do("storm " + (i + 1), () => { raging = true; byViewpoint = other; }, eye: Eye.Any, loops: Many, seconds: 4);
+                    Do("calm", () => { Calm(); Main(); }, eye: Eye.Any, loops: Many, seconds: 3.5f); // one pose tool takes three seconds to get out of its own AFK pose
+                    Do(o.label, () => Set(parameter, o.value), o.mm, loops: 2, seconds: 3);
+                }
+            else foreach (bool other in vr ? new[] { false, true } : new[] { false })
+            {
+                // Nothing at all happens before other shoes are worn for the first time.
+                Do(main.label, () => { byViewpoint = other; Main(); }, main.mm, other ? Eye.Head : Eye.Stays, other ? 1 : 0, still: true);
+                foreach (var o in outfits.Skip(1)) Do(o.label, () => Set(parameter, o.value), o.mm, still: true);
+                Do(tall.label + " again", Tall, tall.mm, still: true);
+                if (vr)
+                {
+                    // SteamVR seated or standing, a playspace mover, leaning over: the headset is not where VRChat expects it. The body is where it should be, so leave everything alone.
+                    bool stoops = tool != null && tool.stoops;
+                    Do("lean about", null, stoops ? null : tall.mm, tool == null ? Eye.Stays : Eye.Any, 0, 3, still: !stoops, at: t => 0.83f + 0.1f * Mathf.Sin(4 * t));
+                    Do("upright", () => target = 1, tall.mm, loops: tool == null ? 0 : 1, seconds: 3, within: Risen);
+                    // Moving the viewpoint now would take the lowered headset for the full height.
+                    Do("low, main shoe", () => { target = 0.88f; Main(); }, main.mm, Eye.Stays, 0, still: true);
+                    Do("low, back", Tall, tall.mm, Eye.Stays, 0, still: true);
+                    Do("upright 2", () => target = 1, tall.mm);
+                    // Look down at the new shoes as soon as one has seen them.
+                    foreach (var (label, wear) in new (string, Action)[] { ("look, main shoe", Main), ("look, back", Tall) })
+                        Do(label, wear, label == "look, back" ? tall.mm : main.mm, loops: 2, seconds: 3, within: Risen, still: true, at: t => t > 1.5f ? 1 : 1 - Mathf.Clamp((t - 0.45f) * 0.25f, 0, 0.12f));
+                    Do("crouch", () => target = 0.5f, eye: Eye.Stays, loops: 0);
+                    Do("crouch, main shoe", Main, eye: Eye.Stays, loops: 0);
+                    Do("crouch, back", Tall, eye: Eye.Stays, loops: 0);
+                    Do("prone", () => target = 0.3f, eye: Eye.Stays, loops: 0);
+                    Do("prone, main shoe", Main, eye: Eye.Stays, loops: 0);
+                    Do("prone, back", Tall, eye: Eye.Stays, loops: 0);
+                    Do("stand up", () => target = 1, tall.mm, seconds: 3, within: Risen);
+                    // Getting up slowly again and again must not raise the viewpoint a little more every time.
+                    Do("up and down", null, tall.mm, loops: tool == null ? 0 : 3, seconds: 11.9f, within: Risen, at: t => 1 - 0.5f * ((t %= 4) < 0.4f ? t / 0.4f : Mathf.Pow(Mathf.Clamp01(1 - (t - 0.4f) / 2.4f), 2)));
+                }
+                else
+                {
+                    foreach (var (label, height) in new[] { ("C", 0.5f), ("C again", 1f), ("Z", 0.3f), ("Z again", 1f) })
+                        Do(label, () => target = height, height == 1 ? tall.mm : null, loops: 2, seconds: 3, within: height == 1 ? 3 : 10);
+                    foreach (var (label, height) in new[] { ("C C", 0.5f), ("Z Z", 0.3f) })
+                        Do(label, () => target = 1, tall.mm, loops: 2, seconds: 3, at: t => t < 0.3f ? height : 1);
+                    Do("C, main shoe", () => { target = 0.5f; Main(); }, loops: 2, seconds: 3, within: 10);
+                    Do("C again, back", () => { target = 1; Tall(); }, tall.mm, loops: 2, seconds: 3);
+                }
+                // Whoever is away is posed by VRChat, so the viewpoint has to wait. The menu of SteamVR counts as being away, and the height of the headset is set there.
+                if (vr) Do("low again", () => { target = 0.88f; Main(); }, main.mm, Eye.Stays, 0);
+                Do("away", () => { me.AFK = true; target = 1; Main(); }, eye: tool == null ? Eye.Stays : Eye.Any, loops: 0, seconds: 3);
+                Do("back again", () => me.AFK = false, main.mm, seconds: 4);
+                Do("shoes, too", Tall, tall.mm);
+                // The head sways while walking. In VR that waits; on the desktop it is followed and put right after stopping.
+                Do("walk, main shoe", () => { me.Velocity = Vector3.forward * 2; Main(); }, eye: vr ? Eye.Stays : Eye.Any, loops: vr ? 0 : 1);
+                Do("walk, back", Tall, eye: vr ? Eye.Stays : Eye.Any, loops: vr ? 0 : 1);
+                Do("stop", () => me.Velocity = Vector3.zero, tall.mm);
+                if (tool != null)
+                    foreach (float height in new[] { 0, 0.5f })
+                    {
+                        // Other shoes raise the poses of the tool as well. In VR the tool may leave the viewpoint with the headset meanwhile, but after the pose it has to be right.
+                        string pose = height > 0 ? "lifted pose" : "pose";
+                        Do(pose, () => Pose_(tool.sitting, height), eye: Eye.Any, loops: Many);
+                        Do(pose + ", main shoe", Main, eye: vr ? Eye.Any : Eye.Head, loops: Many, gains: main.mm - tall.mm, within: 10);
+                        Do(pose + ", back", Tall, eye: vr ? Eye.Any : Eye.Head, loops: Many, gains: tall.mm - main.mm, within: 10);
+                        Do(pose + " off", () => Pose_(0, 0), tall.mm, loops: Many, seconds: 3);
+                    }
+                // Somebody else is posing the body, and nobody says when it is over. Changing shoes again has to put everything right.
+                Do("lie down", () => Emote(8), eye: Eye.Any, loops: 0);
+                Do("lie, main shoe", Main, eye: Eye.Any, loops: 2);
+                Do("get up", () => Emote(0), main.mm, Eye.Any, Many, 3);
+                Do("shoes again", Tall, tall.mm);
+                Do("sit", () => me.Seated = me.InStation = true, eye: Eye.Any, loops: 0);
+                Do("leave the seat", () => me.Seated = me.InStation = false, tall.mm, loops: tool == null ? 1 : 2, seconds: 3); // a tool may drop the viewpoint by itself now
+                if (vr)
+                {
+                    Do("full-body", () => me.TrackingType = Tracking.HeadHandsHipFeet, eye: Eye.Any, loops: 0, also: () =>
+                        Get(Raise.Level) != 0 ? "LIFTED" : tall.mm != null && Mathf.Abs(Hips(me) / zero - Footwear.Factor(uploaded.y, tall.mm.Value / 1000)) > 0.002f ? "SIZE" : null);
+                    Do("half-body", () => me.TrackingType = Tracking.HeadHands, tall.mm, seconds: 3);
+                }
+                Do("switch off", () => Set(BuildPass.Param, 0), main.mm, still: true);
+                if (vr) Do("off, down and up", null, main.mm, Eye.Any, 0, 3, at: t => t < 0.6f ? 0.5f : 1);
+                Do("switch on", () => Set(BuildPass.Param, 1), tall.mm, still: true);
+            }
+
             // Reproducible, and different things at the same time.
-            var dice = new System.Random(20261225); float nextThing = 0;
+            var dice = new System.Random(storm); float nextThing = 0;
             void Rage()
             {
                 if (Time.time < nextThing) return;
                 nextThing = Time.time + 0.03f + 0.4f * (float)dice.NextDouble();
+                Time.captureDeltaTime = 1f / dice.Next(20, 145); // from a crowded world to a fast headset
                 bool Coin() => dice.Next(2) == 0;
-                switch (dice.Next(tool == null ? 9 : 13))
+                switch (dice.Next(tool == null ? 9 : 11))
                 {
                     case 0: case 1: case 2: Set(parameter, outfits[dice.Next(outfits.Length)].value); break;
-                    case 3: me.Upright = new[] { 1, 1, 0.97f, 0.9f, 0.5f, 0.3f }[dice.Next(6)]; break;
+                    case 3: target = new[] { 1, 1, 0.97f, 0.9f, 0.5f, 0.3f }[dice.Next(6)]; break;
                     case 4: me.Velocity = Coin() ? Vector3.zero : Vector3.forward * 2; break;
                     case 5: me.Seated = me.InStation = Coin(); break;
                     case 6: Set(BuildPass.Param, Coin() ? 1 : 0); break;
-                    case 7: if (vr) me.TrackingType = Coin() ? LyumaAv3Runtime.TrackingTypeIndex.HeadHands : LyumaAv3Runtime.TrackingTypeIndex.HeadHandsHipFeet; else me.Grounded = Coin(); break;
-                    case 8: if (Coin()) me.AFK = !me.AFK; else Dance(Coin()); break;
+                    case 7: if (vr) me.TrackingType = Coin() ? Tracking.HeadHands : Tracking.HeadHandsHipFeet; else me.Grounded = Coin(); break;
+                    case 8: if (Coin()) me.AFK = !me.AFK; else Emote(dice.Next(9)); break;
                     case 9: Set(tool.pose, Coin() ? 0 : tool.sitting); break;
                     case 10: Set(tool.height, Coin() ? 0 : 0.5f); break;
-                    case 11: if (tool.hold != null) Set(tool.hold, Coin() ? 1 : 0); break;
-                    case 12: if (tool.grab != null) Set(tool.grab, Coin() ? 1 : 0); break;
                 }
             }
-            // What our parameters did during the step. Written out when it fails.
+
+            // Who took the hips last? This tool takes nothing else, others take the rest of the body with them.
+            // Some avatars have a seat controller that does so in its first state, and the emulator plays that once more after the seat, with or without this tool.
+            var hips = Hold.NoChange; int rest = 0; bool alone = false;
+            void Watch()
+            {
+                var ik = me.IKTrackingOutputData; int now = ((int)ik.trackingHead * 3 + (int)ik.trackingLeftHand) * 3 + (int)ik.trackingLeftFoot;
+                if (ik.trackingHip != hips) { hips = ik.trackingHip; alone = now == rest; }
+                rest = now;
+            }
+
+            // What changed during the step. Written out when it fails.
             float since = Time.time; var history = new List<string>(); var known = new Dictionary<string, string>();
             void Remember()
             {
                 void Note(string name, string value) { if (!known.TryGetValue(name, out var old) || old != value) { known[name] = value; history.Add($"{Time.time - since:0.00} {name}={value}"); } }
-                foreach (var p in me.IntToIndex) if (p.Key.StartsWith(BuildPass.Param) && !p.Key.EndsWith("/Count")) Note(p.Key.Substring(BuildPass.Param.Length), me.Ints[p.Value].value.ToString());
-                foreach (var p in me.BoolToIndex) if (p.Key.StartsWith(BuildPass.Param)) Note(p.Key.Substring(BuildPass.Param.Length), me.Bools[p.Value].value ? "1" : "0");
-                foreach (var name in new[] { "/Still", "/Calm" }) Note(name, Is(BuildPass.Param + name) ? "1" : "0");
-                Note("Upright", me.Upright.ToString("0.00")); Note("Moving", me.Velocity == Vector3.zero ? "0" : "1"); Note("View", View().ToString("0"));
+                foreach (var name in new[] { Raise.Level, Raise.Align, Raise.Count }) Note(name, Get(name).ToString("0"));
+                Note("Upright", me.Upright.ToString("0.0")); Note("view", shift.ToString("0")); Note("hips", hips == Hold.Animation ? alone ? "taken" : "taken with the rest" : "free");
             }
-            int at = -1, frame = -1, failed = 0, moves = 0, sets = 0; float zero = 0, lowest = 0, start = 0, low = 0, high = 0, seen = 0, turn = 0, travel = 0, last = 0; bool up = true, following = false, others = false, halfDone = false, taken = false; int grabs = 0;
-            var was = Pose(); float eyeStart = 0;
+
+            var log = new StringBuilder($"{(vr ? "VR" : "desktop")}, {(tool == null ? "this tool alone" : "with a pose tool")}{(storm != 0 ? ", random events " + storm : "")}\nstep                 level  hips mm  mirror  eyes mm  view mm  loops    dip   turn  verdict\n");
+            int at = -1, frame = -1, failed = 0, loops = 0; float start = 0, low = 0, high = 0, turn = 0, travel = 0, last = 0, shiftStart = 0, calls = 0;
+            var was = Pose();
+            void Begin()
+            {
+                start = low = high = last = Hips(me) - zero; loops = 0; turn = travel = 0; history.Clear();
+                was = Pose(); shiftStart = shift; since = Time.time;
+                steps[at].act?.Invoke();
+            }
+            void Judge(Step s)
+            {
+                float rise = Hips(me) - zero, mirror = Hips(Mirror()) - zero, eyes = Eyes(), view = Viewpoint();
+                // Further down or up than both the old and the new height: the body bounced on the way.
+                float dip = Mathf.Max((travel - Mathf.Abs(rise - start)) / 2, Mathf.Min(start, rise) - low, high - Mathf.Max(start, rise));
+                var wrong = new List<string>();
+                if (s.mm != null && Mathf.Abs(rise - s.mm.Value) >= 1) wrong.Add($"BODY NOT AT {s.mm}");
+                // A pose that leans turns a little of the height sideways.
+                if (s.gains != null && Mathf.Abs(rise - start - s.gains.Value) >= Mathf.Max(1, 0.05f * Mathf.Abs(s.gains.Value))) wrong.Add($"BODY ROSE {rise - start:0.0}, NOT {s.gains}");
+                if (s.eye == Eye.Head && Mathf.Abs(view - eyes) >= s.within) wrong.Add("VIEW NOT AT THE HEAD");
+                if (s.eye == Eye.Stays && Mathf.Abs(shift - shiftStart) >= 0.5f) wrong.Add("VIEW MOVED");
+                if (loops > s.loops) wrong.Add("TOO OFTEN");
+                if (s.mm != null && hips == Hold.Animation && alone) wrong.Add("HIPS NOT GIVEN BACK");
+                if (float.IsNaN(mirror)) wrong.Add("NO MIRROR"); else if (s.mm != null && Mathf.Abs(mirror - rise) >= 1) wrong.Add("MIRROR");
+                if (s.still && dip > Dip) wrong.Add("BOUNCED");
+                if (s.still && turn > Turn) wrong.Add("POSE CHANGED");
+                if (s.also?.Invoke() is string more) wrong.Add(more);
+                if (wrong.Count > 0) { failed++; log.AppendLine("   " + string.Join("  ", history.Skip(Mathf.Max(0, history.Count - 60)))); }
+                if (vr && storm == 0 && at == 0) log.AppendLine("-- Upright by the headset"); if (vr && storm == 0 && at == steps.Count / 2) log.AppendLine("-- Upright by the viewpoint");
+                log.AppendLine($"{s.label,-20} {Get(Raise.Level),5} {rise,8:+0.0;-0.0;0} {mirror,7:+0.0;-0.0;0} {eyes,8:+0.0;-0.0;0} {view,8:+0.0;-0.0;0} {loops,6} {(s.still ? dip : 0),6:0.0} {(s.still ? turn : 0),6:0.0}  {(wrong.Count > 0 ? string.Join(", ", wrong) : s.mm == null && s.gains == null && s.eye == Eye.Any ? "-" : "ok")}");
+            }
             void Tick()
             {
-                if (!EditorApplication.isPlaying || !me) { EditorApplication.update -= Tick; return; }
+                if (!EditorApplication.isPlaying || !me) { Time.captureDeltaTime = 0; EditorApplication.update -= Tick; return; }
                 EditorApplication.QueuePlayerLoopUpdate();
                 if (Time.frameCount == frame) return;
                 frame = Time.frameCount;
-                Follow();
-                float now = Hips(me) - zero;
-                travel += Mathf.Abs(now - last); last = now;
-                if (at >= 0 && !halfDone && steps[at].half != null && me.IntToIndex.TryGetValue(BuildPass.Param + "/Count", out int count) && Is(BuildPass.Param + "/ViewOwned") && me.Ints[count].value is > 3 and < 9) { halfDone = true; steps[at].half(); }
+                if (at >= 0 && steps[at].headset != null) target = steps[at].headset(Time.time - since);
                 if (raging) Rage();
-                if (!wobble && nod == 0) Remember();
-                if (up |= now > -Fall) lowest = Mathf.Min(lowest, now); // after crouching or sitting, wait until the body has come up once
-                low = Mathf.Min(low, now); high = Mathf.Max(high, now);
-                if (Mathf.Abs(View() - seen) > 0.2f) { seen = View(); moves++; }
-                if (Is(BuildPass.Param + "/ViewOwned") != following && (following = !following)) sets++;
-                others |= Is(Raise.Busy); // another tool on the avatar moved the viewpoint
+                Follow();
+                Watch(); Remember();
+                float now = Hips(me) - zero;
+                travel += Mathf.Abs(now - last); last = now; low = Mathf.Min(low, now); high = Mathf.Max(high, now);
+                float count = Get(Raise.Count); if (count == 1 && calls != 1) loops++; calls = count;
                 for (int i = 0; i < limbs.Length; i++) turn = Mathf.Max(turn, Quaternion.Angle(was[i], limbs[i].localRotation));
-                if (HipsHeld() != taken && (taken = !taken)) grabs++;
-                if (nod > 0) me.Upright = 1 - nod * (1.05f + 0.35f * Mathf.Sin(Time.time * 25)); // four times a second
-                if (wobble) me.Upright = (deep ? 0.82f : 0.9f) + (deep ? 0.12f : 0.06f) * Mathf.Sin(Time.time * 6);
-                if (Time.time - since < (at < 0 ? Settle : steps[at].seconds)) return;
-                if (at >= 0)
+                if (at < 0)
                 {
-                    var (label, mm, standing, still, allowed, eye, hips, half, _, _) = steps[at];
-                    if (at == 0) { zero = Hips(me); lowest = 0; start = low = high = 0; turn = 0; Idle = (Eyes() - uploaded) * 1000; log.AppendLine($"(idle animation: eyes {Idle:+0.0;-0.0;0} mm from the view ball)"); }
-                    float rise = Hips(me) - zero, view = View(), mirror = Hips(Mirror()) - zero;
-                    bool fell = standing && lowest < -Fall;
-                    // Further down or up than both the old and the new height: the body bounced on the way.
-                    float dip = Mathf.Max((travel - Mathf.Abs(rise - start)) / 2, Mathf.Min(start, rise) - low, high - Mathf.Max(start, rise));
-                    var wrong = new List<string>();
-                    if (fell) wrong.Add("FELL");
-                    if (mm != null && Mathf.Abs(rise - mm.Value) >= 1) wrong.Add($"EXPECTED {mm}");
-                    if (eye != Eye.Up && mm == null && Is(Raise.Busy)) eye = Eye.Any; // the tool has it, so it is where the tool wants it
-                    if (mm != null && Is(Raise.Busy) != (tool?.grab != null && Is(tool.grab))) wrong.Add("WRONG ABOUT THE TOOL");
-                    // The viewpoint of other shoes goes by the head of the pose being played, the uploaded one by the rest pose.
-                    float? eyes = eye == Eye.Main ? 0 : eye == Eye.Same ? eyeStart : eye == Eye.Up ? eyeStart + rise - start : eye == Eye.Shoe && mm != null ? mm + (Mathf.Abs(mm.Value) < 0.5f ? 0 : Idle) : null;
-                    if (eyes != null && Mathf.Abs(view - eyes.Value) >= 2) wrong.Add($"VIEW NOT {eyes:0.0}");
-                    // Body and viewpoint together, by what the shoes differ. A pose that leans turns a little of that sideways.
-                    if (eye == Eye.Up && outfits.Max(o => o.mm) is float tallest && Mathf.Abs(rise - start - tallest) >= Mathf.Max(1, 0.05f * tallest)) wrong.Add($"BODY NOT {tallest:0.0} HIGHER");
-                    // While upright again the headset may be off by no more than the shoes are worth, or it would have been better to leave it alone.
-                    float? off = vr && mm != null && eye == Eye.Shoe && me.Upright >= 1 ? shift - eyes : null;
-                    if (off != null && Mathf.Abs(off.Value) >= Mathf.Max(2, Mathf.Abs(mm.Value))) wrong.Add("HEADSET");
-                    if (vr && hips != null && HipsHeld() != hips) wrong.Add(hips.Value ? "HIPS TAKEN AWAY" : "HIPS NOT GIVEN BACK");
-                    if (half != null && !halfDone) wrong.Add("NEVER HALF WAY");
-                    if (vr && standing && grabs > 2) wrong.Add($"HIPS TAKEN {grabs} TIMES");
-                    if (label == "full-body" && me.Ints[me.IntToIndex[Raise.Level]].value != 0) wrong.Add("LIFTED");
-                    if (label == "full-body" && Mathf.Abs(rise - zero * (Footwear.Factor(uploaded, outfits.Max(o => o.mm).Value / 1000) - 1)) >= 2) wrong.Add("SIZE");
-                    if (float.IsNaN(mirror)) wrong.Add("NO MIRROR");
-                    if (mm != null && Mathf.Abs(mirror - rise) >= 1) wrong.Add("MIRROR");
-                    if (still && dip > Dip) wrong.Add("BOUNCED");
-                    if (still && turn > Turn) wrong.Add("POSE CHANGED");
-                    if (sets > allowed && !others) wrong.Add("VIEW SET AGAIN");
-                    if (moves > allowed && !others) wrong.Add("VIEW MOVED");
-                    if (wrong.Count > 0) { failed++; log.AppendLine("   " + string.Join("  ", history.Skip(Mathf.Max(0, history.Count - 60)))); }
-                    log.AppendLine($"{label,-20} {me.Ints[me.IntToIndex[Raise.Level]].value,5} {rise,8:+0.0;-0.0;0} {mirror,7:+0.0;-0.0;0} {lowest,7:0} {view,9:+0.0;-0.0;0} {(off == null ? "" : off.Value.ToString("+0.0;-0.0;0")),8} {moves,6} {sets,6} {(still ? dip : 0),6:0.0} {(still ? turn : 0),6:0.0}  {(wrong.Count > 0 ? string.Join(", ", wrong) : mm == null ? "-" : "ok")}{(others ? "  (another tool used the viewpoint)" : "")}");
+                    // The main shoe is worn from the start. Wait for the avatar to load, then measure everything from here.
+                    if (Time.time - since < 2) return;
+                    zero = Hips(me); at = 0; Begin(); return;
                 }
-                if (++at >= steps.Count)
-                {
-                    EditorApplication.update -= Tick;
-                    log.AppendLine(failed == 0 ? "PASS" : $"FAIL {failed}");
-                    File.WriteAllText(Result, log.ToString());
-                    if (failed == 0) Debug.Log("[ShoeHeightSync probe]\n" + log); else Debug.LogError("[ShoeHeightSync probe]\n" + log);
-                    return;
-                }
-                now = Hips(me) - zero;
-                start = low = high = now; seen = View(); moves = sets = 0; turn = travel = 0; last = now; halfDone = false; grabs = 0; history.Clear();
-                others &= at > 0 && steps[at - 1].mm == null; // a tool that moved the viewpoint while down: it has to be set again once up
-                was = Pose(); eyeStart = seen;
-                steps[at].act(); since = Time.time; up = at == 0 || now > -Fall; lowest = at > 0 && up ? now : 0;
+                if (Time.time - since < steps[at].seconds) return;
+                Judge(steps[at]);
+                if (++at < steps.Count) { Begin(); return; }
+                Time.captureDeltaTime = 0; EditorApplication.update -= Tick;
+                log.AppendLine(failed == 0 ? "PASS" : $"FAIL {failed}");
+                File.WriteAllText(Result, log.ToString());
+                if (failed == 0) Debug.Log("[ShoeHeightSync probe]\n" + log); else Debug.LogError("[ShoeHeightSync probe]\n" + log);
             }
+            Main();
             EditorApplication.update += Tick;
         }
     }

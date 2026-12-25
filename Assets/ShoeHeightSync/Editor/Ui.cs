@@ -69,7 +69,7 @@ namespace ShoeHeightSync
         internal static string FloorSummary => Pick("地面：{0}　{1}　视角球 {2:0.000} → {3:0.000} m", "Floor: {0}   {1}   Viewpoint {2:0.000} → {3:0.000} m", "床：{0}　{1}　視点 {2:0.000} → {3:0.000} m");
         internal static string Origin => Pick("模型原点", "Avatar origin", "アバター原点");
         internal static string Adjuster => Pick("MA 地面调整器", "MA Floor Adjuster", "MA フロア調整");
-        internal static string How => Pick("抬高人物，视角一起升高。桌面 C/Z 切换时暂时释放旧视角，最终姿势稳定后恢复鞋高跟随。VR 在站直不动时才移动视角，蹲、坐、趴或头显被调低时等站直后再跟上。全身追踪用缩放补足差值（最多 {0:0.0}%），换鞋后请重新校准。", "The viewpoint rises with the avatar. On desktop, C/Z temporarily releases the viewpoint until the pose settles. In VR the viewpoint only moves while you stand upright and still, and catches up later otherwise. Full-body tracking uses scale compensation (up to {0:0.0}%). Recalibrate after changing shoes.", "アバターと一緒に視点を上げます。デスクトップでは C/Z の姿勢切り替え中だけ視点の追従を解除します。VR では直立して静止しているときだけ視点を動かし、それ以外は立ち上がった後に追従します。フルトラ時はスケールで補正します（最大 {0:0.0}%）。履き替え後は再キャリブレーションしてください。");
+        internal static string How => Pick("人物和视角一起抬高，做法和动作插件的高度滑块一样，只是由换鞋自动触发。VR 在站直时才移动视角；蹲、坐、趴或头显被调低时换鞋，视角等站直后再跟上。全身追踪用缩放补足差值（最多 {0:0.0}%），换鞋后请重新校准。", "Raises the avatar and the viewpoint together, the way the height slider of a pose tool does, but set by the shoes. In VR the viewpoint only moves while you stand upright, and catches up later otherwise. Full-body tracking uses scale compensation (up to {0:0.0}%). Recalibrate after changing shoes.", "アバターと視点を一緒に上げます。ポーズ変更ツールの高さスライダーと同じ方式で、靴に合わせて自動で動きます。VR では直立しているときだけ視点を動かし、それ以外は立ち上がった後に追従します。フルトラ時はスケールで補正します（最大 {0:0.0}%）。履き替え後は再キャリブレーションしてください。");
         internal static string LostMesh => Pick("（网格已丢失）", "(Missing mesh)", "（メッシュなし）");
         internal static string BadPath => Pick("网格或触发物体不在模型上", "The mesh or trigger is outside this avatar.", "メッシュまたは切り替え用オブジェクトがアバター内にありません。");
         internal static string Check => Pick("请检查", "Check", "要確認");
@@ -155,6 +155,5 @@ namespace ShoeHeightSync
         internal static string Hidden => Pick("{0} 一直显示，但形态键或材质会变化。若用它们隐藏鞋子，请指定「换装触发物体」。", "{0} stays enabled but its blend shapes or materials change. Set an outfit trigger if they hide these shoes.", "{0} は常に有効ですが、シェイプキーやマテリアルが変化します。靴を非表示にする場合は切り替え用オブジェクトを指定してください。");
         internal static string BaseError => Pick("模型没有动作（Base）控制器", "No Base controller", "Base コントローラーがありません");
         internal static string TypeError => Pick("鞋高档位参数类型冲突", "Shoe height parameter type mismatch", "靴の高さのパラメーター型が一致しません");
-        internal static string LayerError => Pick("没有可用的基础动作层", "No usable locomotion layer", "使用できる移動レイヤーがありません");
     }
 }

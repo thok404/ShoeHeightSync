@@ -22,7 +22,7 @@ VRChat 模型换鞋时，自动调整站立高度，让每双鞋的鞋底都刚�
 需要 Unity 2022.3、VRChat SDK Avatars 3.7 以上、[Modular Avatar](https://modular-avatar.nadena.dev/docs/intro) 1.17 以上。测试时用的是 SDK 3.10.4 和 Modular Avatar 1.18.1。
 
 1. 在 VCC 或 ALCOM 里给模型项目安装 Modular Avatar。
-2. 从 [Releases](../../releases/latest) 下载 `ShoeHeightSync-x.y.z.unitypackage`。
+2. 从 [Releases](../../releases/latest) 下载 `ShoeHeightSync-x.y.z.unitypackage`。稳定版是 2.1.0。本页说的是重新设计过的 2.1.2，它还没有在 VRChat 客户端里实测，想帮忙测试请下载[测试版 2](https://github.com/thok404/ShoeHeightSync/releases/tag/v2.1.2-beta.2)。
 3. 拖进 Unity 的 Project 窗口，点 Import。
 
 ## 快速开始
@@ -38,10 +38,10 @@ VRChat 模型换鞋时，自动调整站立高度，让每双鞋的鞋底都刚�
 
 | | 主鞋（最常穿的那双） | 其他鞋 |
 |---|---|---|
-| 桌面、半身 | 上传时定好高度和视角球 | 将鞋高差叠加到当前姿势，视角跟着升降。VR 在站直不动时才移动视角 |
+| 桌面、半身 | 上传时定好高度和视角球 | 将鞋高差叠加到当前动作，视角跟着升降。VR 在站直不动时才移动视角 |
 | 全身追踪 | 同上 | 用小幅缩放补足，高度差 17 mm 时约 1.5% |
 
-每双鞋的高度差在上传前就定好了，在游戏里穿上哪双就用哪个值，相当于每双鞋自带一个 Height。它只叠加在当前姿势上，可以和 OVRAS、坐姿游玩、姿势工具的 Height 滑块[一起用](docs/tutorial.md#和其他调高度的方法一起用)。
+它相当于一个由换鞋自动拨动的 Height 滑块：每双鞋的高度差在上传前就定好，在游戏里穿上哪双就用哪个值。它自成一套，不需要安装动作插件。只往正在播放的动作上加一个高度，不改变其他工具的动作，可以和 OVRAS、坐姿游玩、姿势工具[一起用](docs/tutorial.md#和其他调高度的方法一起用)。
 
 全身追踪的差别来自 VRChat：游戏里唯一能移动视角的功能，据玩家反馈[在全身追踪下不生效](https://feedback.vrchat.com/bug-reports/p/1010-temporary-pose-space-does-not-actviate-when-in-fullbody)。
 

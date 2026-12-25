@@ -183,8 +183,119 @@ namespace ShoeHeightSync.Tests
         {
             Scanned(); Build();
             var ours = avatar.expressionParameters.parameters.Where(p => p.name.StartsWith(BuildPass.Param)).ToDictionary(p => p.name, p => p.networkSynced);
-            Assert.That(ours, Is.EquivalentTo(new Dictionary<string, bool> { { BuildPass.Param, true }, { Raise.Level, false }, { Raise.Busy, false }, { Raise.Held, false }, { Raise.Applied, false } }));
+            Assert.That(ours, Is.EquivalentTo(new Dictionary<string, bool> { { BuildPass.Param, true }, { Raise.Level, false }, { Raise.Align, false } }));
         }
+
+        // ---- getting along with other tools ----
+
+        List<AnimatorControllerLayer> Ours() => Controller(Kind.Base).layers.Where(l => l.name.StartsWith(Fingerprint.Ours)).ToList();
+        static string Conditions(AnimatorStateTransition t) => string.Join(" ", t.conditions.Select(c => $"{c.parameter.Split('/').Last()}:{c.mode}:{c.threshold}"));
+        static IEnumerable<AnimatorState> States(AnimatorControllerLayer layer) => layer.stateMachine.states.Select(s => s.state);
+        static IEnumerable<AnimatorStateTransition> Ways(AnimatorControllerLayer layer) => layer.stateMachine.anyStateTransitions.Concat(States(layer).SelectMany(s => s.transitions));
+
+        /// <summary>A tool that uses everything such tools use: pose space, tracking control, drivers, a height slider, sub state machines and a synced layer.</summary>
+        void AddOtherTool(Kind kind, bool leavesPoseSpace)
+        {
+            var tool = new AnimatorController { name = "Other tool" };
+            tool.AddParameter("Pose", UnityEngine.AnimatorControllerParameterType.Int); tool.AddParameter("Lift", UnityEngine.AnimatorControllerParameterType.Float); tool.AddParameter("Upright", UnityEngine.AnimatorControllerParameterType.Float);
+            AnimationClip Clip(string name, float y) { var clip = new AnimationClip { name = name }; foreach (var (k, v) in new[] { ("RootT.y", y), ("RootQ.w", 1f), ("Spine Front-Back", 0f) }) clip.SetCurve("", typeof(Animator), k, AnimationCurve.Constant(0, 1, v)); return clip; }
+            tool.AddLayer("Poses");
+            var machine = tool.layers[0].stateMachine;
+            AnimatorState none = machine.AddState("No pose"), pose = machine.AddStateMachine("Poses").AddState("Pose");
+            none.motion = Clip("Empty", 1);
+            var tree = new BlendTree { name = "Height", blendParameter = "Lift" }; tree.AddChild(Clip("Floor", 0.3f)); tree.AddChild(Clip("Floor lifted", 3.3f)); pose.motion = tree;
+            none.AddTransition(pose).AddCondition(AnimatorConditionMode.NotEqual, 0, "Pose"); pose.AddTransition(none).AddCondition(AnimatorConditionMode.Equals, 0, "Pose"); machine.AddAnyStateTransition(none).AddCondition(AnimatorConditionMode.Greater, 0.8f, "Upright");
+            var enter = ScriptableObject.CreateInstance<VRCAnimatorTemporaryPoseSpace>(); enter.enterPoseSpace = true;
+            var leave = ScriptableObject.CreateInstance<VRCAnimatorTemporaryPoseSpace>(); leave.enterPoseSpace = !leavesPoseSpace;
+            var hold = ScriptableObject.CreateInstance<VRCAnimatorTrackingControl>(); hold.trackingHip = hold.trackingLeftFoot = VRC_AnimatorTrackingControl.TrackingType.Animation;
+            pose.behaviours = new StateMachineBehaviour[] { enter, hold, Raise.Drive(true, Raise.Set("Lift", 0.5f)) }; none.behaviours = new StateMachineBehaviour[] { leave };
+            tool.AddLayer(new AnimatorControllerLayer { name = "Synced", syncedLayerIndex = 0, defaultWeight = 0.5f, stateMachine = new AnimatorStateMachine { name = "Synced" } });
+            var merge = new GameObject("Tool " + kind); merge.transform.SetParent(go.transform, false);
+            var m = merge.AddComponent<ModularAvatarMergeAnimator>(); m.animator = tool; m.layerType = kind; m.pathMode = MergeAnimatorPathMode.Absolute;
+        }
+
+        [Test] public void Everything_of_other_tools_is_built_as_without_this_one()
+        {
+            var kinds = new[] { Kind.Base, Kind.Additive, Kind.Gesture, Kind.Action, Kind.FX, Kind.Sitting };
+            Dictionary<Kind, (string layers, Dictionary<string, string> parameters)> Built(bool withThisTool)
+            {
+                After(); Before();
+                AddOtherTool(Kind.Base, true); AddOtherTool(Kind.FX, true);
+                if (withThisTool) Scanned();
+                Build();
+                if (withThisTool) Assert.That(Ours(), Has.Count.EqualTo(3)); else Assert.That(Ours(), Is.Empty);
+                return kinds.ToDictionary(k => k, k => Controller(k) ? (Fingerprint.Of(Controller(k)), Fingerprint.Parameters(Controller(k))) : ("default", new Dictionary<string, string>()));
+            }
+            var without = Built(false); var with = Built(true);
+            Assert.That(without[Kind.Base].layers, Does.Contain("STATE Pose ").And.Contain("VRCAnimatorTemporaryPoseSpace").And.Contain("LAYER Synced"));
+            foreach (var kind in kinds)
+            {
+                Assert.That(with[kind].layers, Is.EqualTo(without[kind].layers), kind.ToString());
+                Assert.That(without[kind].parameters, Is.SubsetOf(with[kind].parameters), kind.ToString());
+                Assert.That(with[kind].parameters.Keys.Except(without[kind].parameters.Keys), Is.SubsetOf(FromVRChat), "what VRChat itself says");
+            }
+        }
+
+        [Test] public void Whoever_drops_the_viewpoint_tells_us_and_nobody_else_does()
+        {
+            var kinds = new[] { Kind.Base, Kind.Additive, Kind.Gesture, Kind.Action, Kind.FX };
+            foreach (var kind in kinds) AddOtherTool(kind, kind != Kind.Gesture);
+            AddOtherTool(Kind.Sitting, true);
+            Scanned(); Build();
+            foreach (var kind in kinds)
+            {
+                var telling = new List<string>();
+                foreach (var layer in Controller(kind).layers.Where(l => !l.name.StartsWith(Fingerprint.Ours) && l.stateMachine))
+                    foreach (var state in AllStates(layer.stateMachine).Where(s => s.behaviours.Any(Fingerprint.IsOurs)))
+                    {
+                        telling.Add(state.name);
+                        var message = state.behaviours.OfType<VRCAvatarParameterDriver>().Single(Fingerprint.IsOurs);
+                        Assert.That(state.behaviours.Last(), Is.SameAs(message));
+                        Assert.That(message.parameters.Select(p => (p.name, p.type, p.value)), Is.EqualTo(new[] { (Raise.Align, VRC_AvatarParameterDriver.ChangeType.Set, (float)Raise.Later) }));
+                    }
+                Assert.That(telling, Is.EqualTo(kind == Kind.Gesture ? new string[0] : new[] { "No pose" }), kind.ToString());
+                if (kind != Kind.Gesture) Assert.That(Controller(kind).parameters.Select(p => p.name), Does.Contain(Raise.Align));
+            }
+            Assert.That(AllStates(Controller(Kind.Sitting).layers.Last().stateMachine).SelectMany(s => s.behaviours).Where(Fingerprint.IsOurs), Is.Empty, "seats are noticed by the parameter of VRChat");
+        }
+        static IEnumerable<AnimatorState> AllStates(AnimatorStateMachine m) => m.states.Select(s => s.state).Concat(m.stateMachines.SelectMany(s => AllStates(s.stateMachine)));
+
+        static readonly string[] FromVRChat = { "IsLocal", "VRMode", "Upright", "VelocityMagnitude", "Seated", "AFK", "TrackingType" };
+
+        [Test] public void Our_layers_come_last_and_do_only_what_nobody_can_mind()
+        {
+            AddOtherTool(Kind.Base, true); Scanned(); Build();
+            var layers = Controller(Kind.Base).layers;
+            Assert.That(layers.Skip(layers.Length - 3).Select(l => l.name), Is.EqualTo(new[] { "ShoeHeight Body", "ShoeHeight Stance", "ShoeHeight View" }));
+            var behaviours = Ours().SelectMany(States).SelectMany(s => s.behaviours).ToList();
+            // Leaving pose space would drop the viewpoint of another tool. The only exception takes back a move of our own that went to the head of a low pose.
+            var leaving = Ours().SelectMany(States).Where(s => s.behaviours.OfType<VRCAnimatorTemporaryPoseSpace>().Any(b => !b.enterPoseSpace)).ToList();
+            Assert.That(leaving.Select(s => s.name), Is.EqualTo(new[] { "Taken back" }));
+            var ways = Ours().SelectMany(l => States(l).SelectMany(s => s.transitions.Where(t => t.destinationState == leaving[0]).Select(t => (from: s.name, when: Conditions(t))))).ToList();
+            Assert.That(ways.Select(w => w.from).Distinct(), Is.EqualTo(new[] { "Follow", "Follow A", "Follow B" }));
+            Assert.That(ways.Select(w => w.when).Distinct(), Is.EqualTo(new[] { "VRMode:NotEqual:0 Upright:Less:0.9 Count:Less:5", "VRMode:NotEqual:0 Upright:Less:0.94 Count:Greater:4" }));
+            foreach (var b in behaviours.OfType<VRCAnimatorTrackingControl>())
+                Assert.That(new[] { b.trackingHead, b.trackingLeftHand, b.trackingRightHand, b.trackingLeftFoot, b.trackingRightFoot, b.trackingEyes, b.trackingMouth, b.trackingLeftFingers, b.trackingRightFingers },
+                    Is.All.EqualTo(VRC_AnimatorTrackingControl.TrackingType.NoChange));
+            Assert.That(behaviours.OfType<VRCAvatarParameterDriver>().SelectMany(b => b.parameters).Select(p => p.name), Is.All.StartsWith(BuildPass.Param + "/"));
+            Assert.That(behaviours, Is.All.InstanceOf<VRCAnimatorTemporaryPoseSpace>().Or.InstanceOf<VRCAnimatorTrackingControl>().Or.InstanceOf<VRCAvatarParameterDriver>());
+            var read = Ours().SelectMany(Ways).SelectMany(t => t.conditions).Select(c => c.parameter).Distinct().Where(p => !p.StartsWith(BuildPass.Param + "/"));
+            Assert.That(read, Is.EquivalentTo(FromVRChat), "only what VRChat itself says");
+            foreach (var layer in Ours().Skip(1))
+                Assert.That(States(layer).SelectMany(s => UnityEditor.AnimationUtility.GetCurveBindings((AnimationClip)s.motion)).Select(b => b.propertyName).Distinct(), Is.EqualTo(new[] { BuildPass.Param + "/Clock" }), "nothing but Body moves the body");
+        }
+
+        [Test] public void The_layers_are_the_same_for_any_number_of_shoes()
+        {
+            string[] Count() => Ours().Select(l => $"{l.name}: {States(l).Count()}").ToArray();
+            Scanned(); Build();
+            Assert.That(Count(), Is.EqualTo(new[] { "ShoeHeight Body: 4", "ShoeHeight Stance: 5", "ShoeHeight View: 13" }));
+            After(); Before();
+            Shoe(Scanned(), "Boots").use = false; Build();
+            Assert.That(Count(), Is.EqualTo(new[] { "ShoeHeight Body: 3", "ShoeHeight Stance: 5", "ShoeHeight View: 13" }));
+        }
+
+        // ---- height and viewpoint ----
 
         [Test] public void Every_level_moves_the_body_by_exactly_its_offset()
         {
@@ -215,184 +326,75 @@ namespace ShoeHeightSync.Tests
                 }
         }
 
-        [Test] public void Only_desktop_can_release_an_owned_view_on_a_stance_change()
-        {
-            Scanned(); Build();
-            var controller = Controller(Kind.Base);
-            var view = Layer(controller, "ShoeHeight View").stateMachine;
-            Assert.That(view.anyStateTransitions, Has.Length.EqualTo(3));
-            foreach (var exit in view.anyStateTransitions)
-            {
-                Assert.That(exit.conditions.Any(c => c.parameter == "VRMode" && c.mode == AnimatorConditionMode.Equals && c.threshold == 0), Is.True);
-                Assert.That(exit.conditions.Any(c => c.parameter == BuildPass.Param + "/ViewOwned" && c.mode == AnimatorConditionMode.If), Is.True);
-                Assert.That(exit.conditions.Any(c => c.parameter == Raise.Busy && c.mode == AnimatorConditionMode.IfNot), Is.True);
-                Assert.That(exit.destinationState.behaviours.OfType<VRCAnimatorTemporaryPoseSpace>().Single().enterPoseSpace, Is.False);
-            }
-        }
-
-        [Test] public void In_VR_the_view_moves_only_while_standing_upright_and_still()
-        {
-            Scanned(); Build();
-            var controller = Controller(Kind.Base);
-            var view = Layer(controller, "ShoeHeight View").stateMachine;
-            var starts = view.states.Single(s => s.state.name == "Watch height").state.transitions.Where(t => t.destinationState.name.StartsWith("Follow ")).ToList();
-            Assert.That(starts, Has.Count.EqualTo(3 * 4 * 2), "every shoe but the main one, from every other height, with the hips free or held by another tool");
-            foreach (var t in starts)
-            {
-                Assert.That(t.conditions.Any(c => c.parameter == "VRMode" && c.mode == AnimatorConditionMode.NotEqual), Is.True);
-                Assert.That(t.conditions.Any(c => c.parameter == BuildPass.Param + "/Still" && c.mode == AnimatorConditionMode.Greater), Is.True);
-            }
-            using (var play = new Player(go, controller))
-            {
-                bool Still(int frames = 40) { play.Run(frames); return play.animator.GetFloat(BuildPass.Param + "/Still") > 0.5f; }
-                Assert.That(Still(), Is.True);
-                foreach (var (name, away, back) in new[] { ("Upright", 0.88f, 1f), ("Upright", 0.5f, 1f), ("VelocityMagnitude", 2f, 0f), ("Grounded", 0f, 1f), ("Seated", 1f, 0f) })
-                {
-                    play.Set(name, away); Assert.That(Still(3), Is.False, $"{name} {away}");
-                    play.Set(name, back); Assert.That(Still(5), Is.False, $"{name} {back}, too early");
-                    Assert.That(Still(80), Is.True, $"{name} {back}");
-                }
-            }
-        }
-
-        // Levels: 0 the main shoe, 1 +50 mm, 2 +15 mm, 3 -10 mm, 255 somewhere on the way.
-        [TestCase(1f), TestCase(0.5f)] public void In_VR_the_wearer_may_be_bent_by_no_more_than_what_the_shoes_are_worth(float size)
+        // Levels: 0 the main shoe, 1 +50 mm, 2 +15 mm, 3 -10 mm. In bare feet the viewpoint is 10 mm lower, which counts as less upright.
+        [TestCase(1f), TestCase(0.5f)] public void The_view_moves_when_VRChat_plays_the_standing_pose_upright_and_still(float size)
         {
             go.transform.localScale = Vector3.one * size; avatar.ViewPosition *= size; // the way everybody scales an avatar
             Scanned(); Build();
-            var watch = Layer(Controller(Kind.Base), "ShoeHeight View").stateMachine.states.Single(s => s.state.name == "Watch height").state;
-            List<AnimatorStateTransition> Ways(string to, int from) => watch.transitions.Where(t => t.destinationState.name == to && t.conditions.Any(c => c.parameter == Raise.Applied && c.mode == AnimatorConditionMode.Equals && c.threshold == from)).ToList();
-            foreach (var (from, to, mm) in new[] { (0, 1, 50), (2, 1, 35), (3, 1, 50), (255, 1, 50), (0, 2, 15), (1, 2, 15), (0, 3, 10), (1, 3, 10), (255, 3, 10) })
-                foreach (var name in new[] { $"Follow {to}", $"Follow {to} held" })
-                    Assert.That(Ways(name, from).Single().conditions.Single(c => c.parameter == "Upright").threshold, Is.EqualTo(1 - mm / 1000f / Mannequin.ViewHeight).Within(3e-4f), $"{from} to {to}");
-            // Too low for that, the viewpoint goes back to where it was uploaded, if that is nearer than where it is.
-            foreach (var (from, to, count) in new[] { (0, 1, 0), (2, 1, 0), (3, 1, 2), (1, 2, 2), (1, 3, 2), (2, 3, 2), (0, 3, 0), (255, 1, 1) })
-                Assert.That(Ways($"Let go {to}", from), Has.Count.EqualTo(count), $"{from} to {to}");
-            foreach (var t in watch.transitions.Where(t => t.destinationState.name.StartsWith("Let go ")))
-                Assert.That(t.conditions.Any(c => c.parameter == "VRMode" && c.mode == AnimatorConditionMode.NotEqual), Is.True);
+            var idle = States(Ours()[2]).Single(s => s.name == "Aligned");
+            var starts = idle.transitions.Where(t => t.destinationState.name == "Follow").ToList();
+            Assert.That(starts, Has.Count.EqualTo(2));
+            AnimatorStateTransition vr = starts[0], desktop = starts[1];
+            Assert.That(Conditions(vr), Does.StartWith("VRMode:NotEqual:0 Align:Equals:1 Seated:IfNot:0 VelocityMagnitude:Less:0.05 Upright:Greater:"));
+            Assert.That(vr.conditions.Single(c => c.parameter == "Upright").threshold, Is.EqualTo(0.97f - 0.010f / Mannequin.ViewHeight).Within(3e-4f));
+            Assert.That(Conditions(desktop), Is.EqualTo("VRMode:Equals:0 Align:NotEqual:0 Seated:IfNot:0"));
         }
 
-        [Test] public void Leaving_a_seat_tells_that_the_viewpoint_is_back_where_it_was()
+        [Test] public void Nothing_is_measured_while_VRChat_poses_the_body()
         {
             Scanned(); Build();
-            var leaving = Controller(Kind.Sitting).layers.SelectMany(l => l.stateMachine.states).Select(s => s.state)
-                .Where(s => s.behaviours.OfType<VRCAnimatorTemporaryPoseSpace>().Any(b => !b.enterPoseSpace)).ToList();
-            Assert.That(leaving, Is.Not.Empty);
-            foreach (var s in leaving)
-                Assert.That(s.behaviours.OfType<VRCAvatarParameterDriver>().SelectMany(b => b.parameters).Where(p => p.name == Raise.Applied || p.name == Raise.Busy).Select(p => (p.name, p.value)),
-                    Is.EquivalentTo(new[] { (Raise.Busy, 0f), (Raise.Applied, 0f) }), s.name);
-        }
-
-        [Test] public void On_the_desktop_the_view_waits_for_the_end_of_walking_and_of_other_poses()
-        {
-            Scanned(); Build();
-            var controller = Controller(Kind.Base);
-            var watch = Layer(controller, "ShoeHeight View").stateMachine.states.Single(s => s.state.name == "Watch height").state;
-            foreach (var name in new[] { "Settle 1", "Settle 2", "Settle 3" })
-            {
-                var to = watch.transitions.Single(t => t.destinationState.name == name);
-                Assert.That(to.conditions.Any(c => c.parameter == BuildPass.Param + "/Calm" && c.mode == AnimatorConditionMode.Greater), Is.True, name);
-                Assert.That(to.destinationState.transitions.Any(t => t.destinationState == watch && t.conditions.Any(c => c.parameter == BuildPass.Param + "/Calm" && c.mode == AnimatorConditionMode.Less)), Is.True, name);
-            }
-            using (var play = new Player(go, controller))
-            {
-                bool Calm(int frames) { play.Run(frames); return play.animator.GetFloat(BuildPass.Param + "/Calm") > 0.5f; }
-                Assert.That(Calm(80), Is.True);
-                play.Set("Upright", 0.3f); Assert.That(Calm(3), Is.True, "crouching with C is followed on the desktop");
-                play.Set("VelocityMagnitude", 2); Assert.That(Calm(3), Is.False);
-                play.Set("VelocityMagnitude", 0); Assert.That(Calm(5), Is.False); Assert.That(Calm(80), Is.True);
-            }
+            var view = States(Ours()[2]).ToDictionary(s => s.name);
+            string[] Ways(string from, string to) => view[from].transitions.Where(t => t.destinationState == view[to]).Select(Conditions).ToArray();
+            Assert.That(Ways("Aligned", "Not now"), Does.Contain("Align:NotEqual:0 AFK:If:0"));
+            Assert.That(view["Aligned"].transitions.First().destinationState, Is.SameAs(view["Not now"]), "before anything is measured");
+            Assert.That(Ways("Not now", "Let them finish"), Has.Length.EqualTo(2).And.All.EndsWith("AFK:IfNot:0"), "one for VR, one for the desktop");
+            Assert.That(view["Not now"].transitions, Has.Length.EqualTo(2));
         }
 
         [Test] public void The_hips_are_given_back_to_tracking()
         {
             Scanned(); Build();
-            var ours = Controller(Kind.Base).layers.Where(l => l.name.StartsWith("ShoeHeight ")).SelectMany(l => l.stateMachine.states).Select(s => s.state).ToList();
-            VRCAnimatorTrackingControl Of(AnimatorState s) => s.behaviours.OfType<VRCAnimatorTrackingControl>().SingleOrDefault();
-            foreach (var s in ours.Where(s => Of(s)))
+            VRC_AnimatorTrackingControl.TrackingType? Hips(AnimatorState s) => s.behaviours.OfType<VRCAnimatorTrackingControl>().SingleOrDefault()?.trackingHip;
+            var ours = Ours().SelectMany(States).ToList();
+            Assert.That(ours.Where(s => Hips(s) == VRC_AnimatorTrackingControl.TrackingType.Animation).Select(s => s.name), Is.EqualTo(new[] { "Follow" }));
+            // Every way on from there leads to a state that gives them back, and there is always a way on.
+            var seen = new HashSet<AnimatorState>(); var next = new Queue<AnimatorState>(ours.Where(s => s.name == "Follow"));
+            while (next.Count > 0)
             {
-                var b = Of(s);
-                Assert.That(new[] { b.trackingHead, b.trackingLeftHand, b.trackingRightHand, b.trackingLeftFoot, b.trackingRightFoot, b.trackingEyes, b.trackingMouth, b.trackingLeftFingers, b.trackingRightFingers },
-                    Is.All.EqualTo(VRC_AnimatorTrackingControl.TrackingType.NoChange), s.name);
+                var state = next.Dequeue();
+                Assert.That(state.transitions.Any(t => t.conditions.Length == 0 && t.hasExitTime), Is.True, state.name);
+                foreach (var to in state.transitions.Select(t => t.destinationState).Where(t => Hips(t) != VRC_AnimatorTrackingControl.TrackingType.Tracking))
+                { Assert.That(to.name, Does.StartWith("Follow ")); if (seen.Add(to)) next.Enqueue(to); }
             }
-            var taking = ours.Where(s => Of(s) && Of(s).trackingHip == VRC_AnimatorTrackingControl.TrackingType.Animation).ToList();
-            Assert.That(taking.Select(s => s.name), Is.EquivalentTo(new[] { "Follow 1", "Follow 2", "Follow 3" }));
-            // Every way on from there leads to a state that gives them back, or is open only while another tool has them.
-            foreach (var start in taking)
-            {
-                var seen = new HashSet<AnimatorState>(); var next = new Queue<AnimatorState>(new[] { start });
-                while (next.Count > 0)
-                    foreach (var way in next.Dequeue().transitions)
-                    {
-                        var to = way.destinationState;
-                        if (way.conditions.Any(c => c.parameter == Raise.Held && c.mode == AnimatorConditionMode.If) || Of(to) && Of(to).trackingHip == VRC_AnimatorTrackingControl.TrackingType.Tracking) continue;
-                        Assert.That(to.name, Does.StartWith("Follow "), start.name);
-                        if (seen.Add(to)) next.Enqueue(to);
-                    }
-            }
+            Assert.That(seen, Has.Count.EqualTo(2));
         }
 
-        [Test] public void Hips_held_by_another_tool_are_noted_and_left_alone()
-        {
-            var tool = new AnimatorController(); tool.AddLayer("Anchor");
-            foreach (var (name, to) in new[] { ("Free", VRC_AnimatorTrackingControl.TrackingType.Tracking), ("Anchored", VRC_AnimatorTrackingControl.TrackingType.Animation) })
-            {
-                var control = ScriptableObject.CreateInstance<VRCAnimatorTrackingControl>(); control.trackingHip = to;
-                var state = tool.layers[0].stateMachine.AddState(name); state.motion = new AnimationClip(); state.behaviours = new StateMachineBehaviour[] { control };
-            }
-            // The same once more from a layer that is synced to the first.
-            var over = ScriptableObject.CreateInstance<VRCAnimatorTrackingControl>(); over.trackingHip = VRC_AnimatorTrackingControl.TrackingType.Animation;
-            var synced = new AnimatorControllerLayer { name = "Synced", syncedLayerIndex = 0, defaultWeight = 1, stateMachine = new AnimatorStateMachine() };
-            synced.SetOverrideBehaviours(tool.layers[0].stateMachine.states.Single(s => s.state.name == "Free").state, new StateMachineBehaviour[] { over });
-            tool.AddLayer(synced);
-            var merge = new GameObject("Tool"); merge.transform.SetParent(go.transform, false);
-            var m = merge.AddComponent<ModularAvatarMergeAnimator>(); m.animator = tool; m.layerType = Kind.Base; m.pathMode = MergeAnimatorPathMode.Absolute;
-            Scanned(); Build();
-            var states = Controller(Kind.Base).layers.SelectMany(l => l.stateMachine.states).Select(s => s.state).ToList();
-            float Notes(string state) => states.Single(s => s.name == state).behaviours.OfType<VRCAvatarParameterDriver>().SelectMany(b => b.parameters).Single(p => p.name == Raise.Held).value;
-            Assert.That(Notes("Anchored"), Is.EqualTo(1));
-            Assert.That(Notes("Free"), Is.EqualTo(0));
-            Assert.That(Layer(Controller(Kind.Base), "Synced").GetOverrideBehaviours(states.Single(s => s.name == "Free")).OfType<VRCAvatarParameterDriver>().SelectMany(b => b.parameters).Single(p => p.name == Raise.Held).value, Is.EqualTo(1));
-            foreach (var s in states.Where(s => s.name == "Release view" || s.name.EndsWith(" held")))
-                Assert.That(s.behaviours.OfType<VRCAnimatorTrackingControl>(), Is.Empty, s.name);
-        }
-
-        [Test] public void Low_poses_of_other_tools_are_told_from_standing_ones()
-        {
-            var tool = new AnimatorController(); tool.AddLayer("Poses");
-            AnimationClip Pose(string name, float y) { var clip = new AnimationClip { name = name }; foreach (var (k, v) in new[] { ("RootT.y", y), ("RootQ.w", 1f), ("Spine Front-Back", 0f) }) clip.SetCurve("", typeof(Animator), k, AnimationCurve.Constant(0, 1, v)); return clip; }
-            var machine = tool.layers[0].stateMachine;
-            machine.AddState("Off").motion = new AnimationClip();
-            machine.AddState("Idle").motion = Pose("Idle", 0.95f);
-            machine.AddState("Chair").motion = Pose("Chair", 0.64f);
-            var lift = new BlendTree { name = "Height", blendParameter = "Lift" }; lift.AddChild(Pose("Floor", 0.3f)); lift.AddChild(Pose("Floor lifted", 3.3f));
-            tool.AddParameter("Lift", UnityEngine.AnimatorControllerParameterType.Float);
-            machine.AddState("Floor").motion = lift;
-            var merge = new GameObject("Tool"); merge.transform.SetParent(go.transform, false);
-            var m = merge.AddComponent<ModularAvatarMergeAnimator>(); m.animator = tool; m.layerType = Kind.Base; m.pathMode = MergeAnimatorPathMode.Absolute;
-            Scanned(); Build();
-            var states = Controller(Kind.Base).layers.SelectMany(l => l.stateMachine.states).Select(s => s.state).ToList();
-            float Posed(string state) => states.Single(s => s.name == state).behaviours.OfType<VRCAvatarParameterDriver>().SelectMany(b => b.parameters).Single(p => p.name == BuildPass.Param + "/Posed1").value;
-            Assert.That(new[] { "Off", "Idle", "Chair", "Floor" }.Select(Posed), Is.EqualTo(new[] { 0f, 0f, 1f, 1f }));
-        }
-
-        [Test] public void Desktop_sampling_requires_a_settled_pose_and_a_second_evaluation()
+        [Test] public void Getting_up_matters_on_the_desktop_and_after_a_seat()
         {
             Scanned(); Build();
             var controller = Controller(Kind.Base);
-            var weights = Layer(controller, "ShoeHeight Desktop weights");
-            Assert.That(weights.syncedLayerIndex, Is.GreaterThanOrEqualTo(0));
-            var view = Layer(controller, "ShoeHeight View").stateMachine;
-            var candidates = view.states.Select(s => s.state).Where(s => s.name.StartsWith("Desktop stable ")).ToArray();
-            Assert.That(candidates, Has.Length.EqualTo(9), "three nonzero levels × three poses");
-            foreach (var candidate in candidates)
+            using (var play = new Player(go, controller))
             {
-                Assert.That(candidate.behaviours.OfType<VRCAnimatorTemporaryPoseSpace>(), Is.Empty);
-                var enter = candidate.transitions.Single(t => t.destinationState.behaviours.OfType<VRCAnimatorTemporaryPoseSpace>().Any(b => b.enterPoseSpace));
-                Assert.That(enter.conditions.Any(c => c.parameter.StartsWith(BuildPass.Param + "/Desktop/") && c.mode == AnimatorConditionMode.Greater && c.threshold >= .999f), Is.True);
-                Assert.That(enter.conditions.Any(c => c.parameter == "Upright"), Is.True);
-                Assert.That(enter.conditions.Any(c => c.parameter == Raise.Level), Is.True);
+                int layer = Array.FindIndex(controller.layers, l => l.name == "ShoeHeight Stance");
+                string After(string name, float value, float seconds = 0.1f)
+                {
+                    play.Set(name, value); play.Run(Mathf.RoundToInt(seconds / 0.02f));
+                    return new[] { "Standing", "Crouching", "Prone", "Seated", "Out of the seat" }.Single(n => play.animator.GetCurrentAnimatorStateInfo(layer).IsName(n));
+                }
+                Assert.That(After("VRMode", 1), Is.EqualTo("Standing"));
+                foreach (float height in new[] { 0.9f, 0.5f, 0.3f, 1 }) Assert.That(After("Upright", height), Is.EqualTo("Standing"), "in VR the headset takes the viewpoint along");
+                foreach (int vr in new[] { 1, 0 })
+                {
+                    After("VRMode", vr);
+                    Assert.That(After("Seated", 1), Is.EqualTo("Seated"));
+                    Assert.That(After("Seated", 0), Is.EqualTo("Out of the seat"));
+                }
+                Assert.That(After("Upright", 0.5f), Is.EqualTo("Crouching"));
+                Assert.That(After("Upright", 0.3f), Is.EqualTo("Prone"));
+                Assert.That(After("Upright", 1), Is.EqualTo("Standing"));
             }
+            var asking = States(Ours()[1]).SelectMany(s => s.behaviours.OfType<VRCAvatarParameterDriver>().SelectMany(b => b.parameters).Select(p => $"{s.name}: {p.name} {p.value}"));
+            Assert.That(asking, Is.EquivalentTo(new[] { $"Standing: {Raise.Align} {Raise.Now}", $"Crouching: {Raise.Align} {Raise.Now}", $"Prone: {Raise.Align} {Raise.Now}", $"Out of the seat: {Raise.Align} {Raise.Later}" }));
         }
 
         [Test] public void Bare_feet_count_only_after_a_moment_without_shoes()
@@ -413,28 +415,6 @@ namespace ShoeHeightSync.Tests
                 Assert.That(Wear(2, 6), Is.EqualTo("No shoe"));
                 Assert.That(Wear(2, 10), Is.EqualTo("Shoe 1"));
             }
-        }
-
-        [Test] public void Pose_space_of_other_tools_is_watched()
-        {
-            var other = new AnimatorController(); other.AddLayer("Sleep tool"); other.AddParameter("Sleep", UnityEngine.AnimatorControllerParameterType.Bool);
-            var machine = other.layers[0].stateMachine;
-            foreach (var enter in new[] { false, true })
-            {
-                var pose = ScriptableObject.CreateInstance<VRCAnimatorTemporaryPoseSpace>();
-                pose.enterPoseSpace = enter;
-                machine.AddState(enter ? "Lie down" : "Get up").behaviours = new StateMachineBehaviour[] { pose };
-            }
-            for (int i = 0; i < avatar.baseAnimationLayers.Length; i++)
-                if (avatar.baseAnimationLayers[i].type == Kind.FX) { avatar.baseAnimationLayers[i].isDefault = false; avatar.baseAnimationLayers[i].animatorController = other; }
-            Scanned(); Build();
-            var states = Controller(Kind.FX).layers.SelectMany(l => l.stateMachine.states).Select(s => s.state).ToList();
-            string Sets(string state) => string.Join(",", states.Single(s => s.name == state).behaviours.OfType<VRCAvatarParameterDriver>().SelectMany(b => b.parameters).Select(p => p.name.Split('/')[1] + p.value));
-            Assert.That(Sets("Lie down"), Is.EqualTo("Busy1"));
-            Assert.That(Sets("Get up"), Is.EqualTo("Busy0"));
-            bool Moves(string state) => states.Single(s => s.name == state).behaviours.OfType<VRCAnimatorTemporaryPoseSpace>().Any();
-            Assert.That(Moves("Lie down"), Is.True);
-            Assert.That(Moves("Get up"), Is.False, "clearing is left to the View layer, which keeps the viewpoint of the shoes if the tool had not moved it");
         }
 
         [Test] public void Without_a_main_shoe_the_view_ball_stays()

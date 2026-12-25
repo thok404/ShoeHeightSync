@@ -36,7 +36,8 @@ namespace ShoeHeightSync.Dev
         }
 
         /// <param name="saved">True writes meshes and the humanoid avatar to <see cref="Folder"/>, which entering Play mode needs.</param>
-        public static GameObject Create(bool saved)
+        /// <param name="poseTool">With a stand-in for the pose tools many avatars have, or with this tool alone.</param>
+        public static GameObject Create(bool saved, bool poseTool = true)
         {
             var root = new GameObject(Name);
             var made = new List<Object>();
@@ -108,7 +109,7 @@ namespace ShoeHeightSync.Dev
                 item.gameObject.AddComponent<ModularAvatarObjectToggle>().Objects = new List<ToggledObject> { new ToggledObject { Object = new AvatarObjectReference(worn), Active = true } };
             }
 
-            if (saved) { Save(made); PoseTool(root.transform); }
+            if (saved) { Save(made); if (poseTool) PoseTool(root.transform); }
             return root;
         }
 
@@ -124,13 +125,11 @@ namespace ShoeHeightSync.Dev
 
         /// <summary>Parameters of the simulated pose tool: 1 = sit on a chair, and how far the pose is lifted off the ground (1 = half a metre or so).</summary>
         public const string Pose = "PoseTool/Pose", PoseHeight = "PoseTool/Height";
-        /// <summary>Two more switches of it: hold the hips and feet where the animation has them while standing, like the anchors of sleep tools, and take the viewpoint without saying anything about the hips.</summary>
-        public const string Hold = "PoseTool/Hold", Grab = "PoseTool/Grab";
 
         /// <summary>
         /// Stands in for the pose changing tools many avatars have. Without it the mannequin passes while real avatars fail.
-        /// They leave pose space on every return to standing, also when they had not moved the viewpoint: the shoes must keep theirs.
-        /// And they play a pose of their own over the standing one, whatever the height of the headset. In VR they move the viewpoint only when their height slider is up.
+        /// They leave pose space at the end of every pose, also when they had not moved the viewpoint, and some do on every return to standing. The viewpoint of the shoes is gone then.
+        /// And they play a pose of their own over the standing one, whatever the height of the headset. They move the viewpoint only when their height slider is up.
         /// </summary>
         static void PoseTool(Transform root)
         {
@@ -190,33 +189,14 @@ namespace ShoeHeightSync.Dev
 
             posing.AddLayer("Pose tool view");
             var view = posing.layers[1].stateMachine;
-            AnimatorState own = view.AddState("Default view"), settle = view.AddState("Pose blends in"), taken = view.AddState("Viewpoint in the pose");
-            own.motion = taken.motion = none.motion; settle.motion = Wait("Wait", 0.4f);
+            AnimatorState own = view.AddState("Default view"), posed = view.AddState("Posing"), settle = view.AddState("Pose blends in"), taken = view.AddState("Viewpoint in the pose");
+            own.motion = posed.motion = taken.motion = none.motion; settle.motion = Wait("Wait", 0.4f);
             own.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = false;
             taken.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = true;
-            Go(own, settle, 0, (Pose, AnimatorConditionMode.Equals, 1), (PoseHeight, AnimatorConditionMode.Greater, 0.01f));
+            foreach (var state in new[] { posed, settle, taken }) Go(state, own, 0, (Pose, AnimatorConditionMode.NotEqual, 1));
+            Go(own, posed, 0, (Pose, AnimatorConditionMode.Equals, 1)); Go(posed, settle, 0, (PoseHeight, AnimatorConditionMode.Greater, 0.01f));
             var settled = settle.AddTransition(taken); settled.hasExitTime = true; settled.exitTime = 1; settled.duration = 0;
-            Go(taken, own, 0, (Pose, AnimatorConditionMode.NotEqual, 1)); Go(taken, own, 0, (PoseHeight, AnimatorConditionMode.Less, 0.01f));
-
-            foreach (var name in new[] { Hold, Grab }) posing.AddParameter(name, UnityEngine.AnimatorControllerParameterType.Bool);
-            (AnimatorState off, AnimatorState on) Switch(string name)
-            {
-                posing.AddLayer(name);
-                var m = posing.layers.Last().stateMachine;
-                AnimatorState off = m.AddState(name + " off"), on = m.AddState(name + " on");
-                off.motion = on.motion = none.motion;
-                Go(off, on, 0, (name, AnimatorConditionMode.If, 0)); Go(on, off, 0, (name, AnimatorConditionMode.IfNot, 0));
-                return (off, on);
-            }
-            var (free, held) = Switch(Hold);
-            foreach (var (state, to) in new[] { (free, VRC.SDKBase.VRC_AnimatorTrackingControl.TrackingType.Tracking), (held, VRC.SDKBase.VRC_AnimatorTrackingControl.TrackingType.Animation) })
-            {
-                var control = state.AddStateMachineBehaviour<VRCAnimatorTrackingControl>();
-                control.trackingHip = control.trackingLeftFoot = control.trackingRightFoot = to;
-            }
-            var (left, grabbed) = Switch(Grab);
-            left.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = false;
-            grabbed.AddStateMachineBehaviour<VRCAnimatorTemporaryPoseSpace>().enterPoseSpace = true;
+            Go(taken, own, 0, (PoseHeight, AnimatorConditionMode.Less, 0.01f));
 
             AssetDatabase.SaveAssets();
             Merge(leaving, VRCAvatarDescriptor.AnimLayerType.FX);
