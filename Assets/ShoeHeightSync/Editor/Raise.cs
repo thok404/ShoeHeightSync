@@ -7,7 +7,6 @@ using UnityEngine;
 using VRC.SDK3.Avatars.Components;
 using VRC.SDKBase;
 using Mode = UnityEditor.Animations.AnimatorConditionMode;
-using Tracking = VRC.SDKBase.VRC_AnimatorTrackingControl.TrackingType;
 using Type = UnityEngine.AnimatorControllerParameterType;
 
 namespace ShoeHeightSync
@@ -92,12 +91,7 @@ namespace ShoeHeightSync
             var b = ScriptableObject.CreateInstance<VRCAnimatorTemporaryPoseSpace>();
             b.enterPoseSpace = enter; b.fixedDelay = true; b.delayTime = 0; return b;
         }
-        static VRCAnimatorTrackingControl Hips(Tracking to)
-        {
-            var b = ScriptableObject.CreateInstance<VRCAnimatorTrackingControl>(); b.trackingHip = to; return b;
-        }
-
-        /// <param name="offsets">Metres to stand higher than in the main shoe, for every value of <see cref="Level"/>. The first one is 0.</param>
+        /// <param name="offsets">Metres to stand higher than the original avatar, for every value of <see cref="Level"/>. The first one is 0.</param>
         /// <returns>What went wrong, or null.</returns>
         public static string Install(AnimatorServicesContext asc, VRCAvatarDescriptor avatar, Animator animator, IReadOnlyList<float> offsets)
         {
@@ -109,8 +103,7 @@ namespace ShoeHeightSync
             float unit = 1 / (animator.humanScale * animator.transform.lossyScale.y); // metres to RootT
             BodyLayer(c, offsets.Select(o => o * unit).ToList());
             StanceLayer(c);
-            // With the viewpoint of a lower shoe the wearer is less upright than with that of the main one.
-            ViewLayer(c, Upstanding + Mathf.Min(0, offsets.Min()) / avatar.ViewPosition.y);
+            ViewLayer(c, Upstanding); // All offsets are non-negative with the original viewpoint.
             return null;
         }
 
@@ -191,7 +184,7 @@ namespace ShoeHeightSync
         }
 
         /// <summary>
-        /// For the wearer only. Does nothing at all until other shoes than the main one are worn, and in VR not after going back to it either.
+        /// For the wearer only. Wait for a positive level; return to quiet at level zero in VR.
         /// On the desktop every request is met at once. In VR the headset is taken for the head of whatever pose is playing, so it has to be the standing one, and the wearer has to stand upright.
         /// </summary>
         static void ViewLayer(VirtualAnimatorController c, float upright)
@@ -199,15 +192,15 @@ namespace ShoeHeightSync
             var machine = Layer(c, "View").StateMachine;
             VirtualState loading = State(machine, "Loading", 1.5f), quiet = State(machine, "As uploaded", 1), idle = State(machine, "Aligned", 1);
             VirtualState low = State(machine, "Not now", 1), wait = State(machine, "Let them finish", Finishing, Drive(true, Set(Align, Now)));
-            // As the height slider of pose tools does it: the hips go by the animation meanwhile, or the body would hang from the old viewpoint and never rise.
-            VirtualState start = State(machine, "Follow", Step, PoseSpace(true), Hips(Tracking.Animation), Drive(true, Set(Align, Done), Set(Count, 0)));
+            // Keep the original TPS sequence. Never claim or restore hip tracking: it belongs to VRChat or another tool.
+            VirtualState start = State(machine, "Follow", Step, PoseSpace(true), Drive(true, Set(Align, Done), Set(Count, 0)));
             VirtualState a = State(machine, "Follow A", Step, PoseSpace(true), Drive(true, Add(Count, 1))), b = State(machine, "Follow B", Step, PoseSpace(true), Drive(true, Add(Count, 1)));
-            VirtualState arrived = State(machine, "Arrived", Step, PoseSpace(true), Hips(Tracking.Tracking));
+            VirtualState arrived = State(machine, "Arrived", Step, PoseSpace(true));
             // The head was swaying, so once more after stopping.
-            VirtualState walking = State(machine, "Arrived walking", 1, PoseSpace(true), Hips(Tracking.Tracking)), again = State(machine, "Once more", Step, Drive(true, Set(Align, Now)));
+            VirtualState walking = State(machine, "Arrived walking", 1, PoseSpace(true)), again = State(machine, "Once more", Step, Drive(true, Set(Align, Now)));
             // The wearer is not upright any more. Take the viewpoint back, and once they are, try again.
             // But if it was the moment the viewpoint was moved, that was the head of an emote or of a low pose, and would be again. If a tool even ends its pose because of this, forget that as well, or the two would go on forever.
-            VirtualState back = State(machine, "Taken back", Finishing, PoseSpace(false), Hips(Tracking.Tracking)), forget = State(machine, "Forget it", Step, Drive(true, Set(Align, Done)));
+            VirtualState back = State(machine, "Taken back", Finishing, PoseSpace(false)), forget = State(machine, "Forget it", Step, Drive(true, Set(Align, Done)));
             machine.DefaultState = loading;
 
             AnimatorCondition Asked(int align) => new AnimatorCondition { parameter = Align, mode = Mode.Equals, threshold = align };
@@ -231,7 +224,7 @@ namespace ShoeHeightSync
             foreach (var (here, next) in new[] { (a, b), (b, a) })
                 here.Transitions = new[] { (vr, Calls), (desktop, DesktopCalls) }.SelectMany(m => new[] { When.To(arrived, 0, m.Item1, c.Above(Count, m.Item2 - 1), still), When.To(walking, 0, m.Item1, c.Above(Count, m.Item2 - 1), moving) })
                     .Prepend(When.To(back, 0, vr, c.Below("Upright", Bent), c.Above(Count, Early - 1))).Prepend(Fell()).Append(When.After(next, 1)).ToImmutableList();
-            arrived.Transitions = ImmutableList.Create(When.To(quiet, 0, vr, main), When.After(idle, 1)); // in VR the main shoe needs nothing from here on
+            arrived.Transitions = ImmutableList.Create(When.To(quiet, 0, vr, main), When.After(idle, 1)); // in VR level zero needs nothing from here on
             walking.Transitions = ImmutableList.Create(When.To(idle, 0, c.Is(Align, true)), When.To(again, 0, still));
             again.Transitions = ImmutableList.Create(When.After(idle, 1));
             back.Transitions = ImmutableList.Create(When.To(again, 0, c.Above(Count, Early - 1)), When.After(forget, 1));

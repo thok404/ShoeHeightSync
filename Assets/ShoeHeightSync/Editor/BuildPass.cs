@@ -20,8 +20,8 @@ namespace ShoeHeightSync
 {
     /// <summary>
     /// Runs on the build copy only, after every outfit switch (MA, VRCFury, hand-made) is in the final FX controller.
-    /// The main shoe is handled for good: hips and view ball are raised by an MA Floor Adjuster, and nothing runs in game for it.
-    /// For other shoes one state machine picks the tallest visible one. Raise.cs turns that into standing height and viewpoint.
+    /// The avatar as supplied is level zero. Never create or move a floor adjuster or write ViewPosition.
+    /// For all shoes one state machine picks the tallest visible one. Raise.cs turns that into standing height and viewpoint.
     /// With full-body trackers VRChat cannot move the viewpoint, so the small rest is made up by scaling the skeleton:
     /// an object with its own scale constraint for every size, exactly one of them on. Only object toggles are animated,
     /// because VRChat copies those to the mirror and shadow avatars, unlike constraint settings.
@@ -29,7 +29,8 @@ namespace ShoeHeightSync
     public sealed class BuildPass : Plugin<BuildPass>
     {
         public override string QualifiedName => "local.shoe-height-sync";
-        public override string DisplayName => Setup.Name;
+        internal const string Version = "2.1.3";
+        public override string DisplayName => Setup.Name + " · " + Version;
         internal const string Param = "ShoeHeightSync", Holder = "__ShoeHeightSync";
         const string One = Param + "/One", Worn = Param + "/Worn", Ready = Param + "/Ready";
         const float BootSeconds = 0.5f;
@@ -43,11 +44,11 @@ namespace ShoeHeightSync
                 .WithRequiredExtension(typeof(AnimatorServicesContext), s => s.Run(Ui.Apply, Execute));
         }
 
-        sealed class Carried { public string master = Param; public float main, viewY; }
+        sealed class Carried { public string master = Param; }
 
         sealed class Level
         {
-            /// <summary>Metres to stand higher than the avatar already does for the main shoe.</summary>
+            /// <summary>Metres above the unmodified baseline.</summary>
             public float offset;
             public int value;       // of the Level parameter, 0 = no change
             public string size;     // object that holds the matching skeleton scale
@@ -68,7 +69,6 @@ namespace ShoeHeightSync
                 {
                     var different = Setup.Differences(cfg, feet);
                     if (different.Count > 0) Report(ErrorSeverity.NonFatal, Ui.Different + string.Join(Ui.Separator, different), cfg);
-                    StandOnMainShoe(ctx, cfg, feet);
                 }
                 // Local parameters, to be the same in all controllers of the avatar. They use no sync bits.
                 if (!cfg.TryGetComponent(out ModularAvatarParameters p)) p = cfg.gameObject.AddComponent<ModularAvatarParameters>();
@@ -76,23 +76,6 @@ namespace ShoeHeightSync
                 p.parameters.Add(new ParameterConfig { nameOrPrefix = Raise.Align, remapTo = "", syncType = ParameterSyncType.Int, localOnly = true, saved = false });
             }
             catch (InvalidOperationException e) { Report(ErrorSeverity.NonFatal, e.Message, cfg); }
-        }
-
-        // Moves the floor to the sole of the main shoe. MA then raises the hips and the view ball together.
-        static void StandOnMainShoe(BuildContext ctx, ShoeHeightConfig cfg, Footwear feet)
-        {
-            float main = cfg.MainDrop(feet.root);
-            if (main <= Footwear.MinAdjust) return;
-            var adjuster = Footwear.Adjuster(feet.root);
-            if (!adjuster)
-            {
-                if (feet.root.GetComponentInChildren<ModularAvatarFloorAdjuster>(false))
-                { Report(ErrorSeverity.NonFatal, Ui.ConflictFloor, cfg); return; }
-                adjuster = Child(feet.root, "ShoeHeight Floor").gameObject.AddComponent<ModularAvatarFloorAdjuster>();
-            }
-            adjuster.transform.position = feet.root.position + feet.root.rotation * Vector3.up * (feet.floor - main);
-            var carried = ctx.GetState<Carried>();
-            carried.main = main; carried.viewY = feet.view.y + main;
         }
 
         static void Execute(BuildContext ctx)
@@ -134,23 +117,22 @@ namespace ShoeHeightSync
             if (shoes.Count == 0) return;
 
             var carried = ctx.GetState<Carried>();
-            if (carried.main > 0) avatar.ViewPosition = new Vector3(avatar.ViewPosition.x, carried.viewY, avatar.ViewPosition.z);
 
             var builder = new Builder(ctx, asc, fx);
             var levels = new List<Level>(); // tallest first
             foreach (var group in shoes.GroupBy(s => Mathf.RoundToInt(s.Drop * 10000)).OrderByDescending(g => g.Key))
             {
-                var level = new Level { offset = group.First().Drop - carried.main };
+                var level = new Level { offset = group.First().Drop };
                 level.visible.AddRange(group.Select(builder.Visibility).Where(v => v != null));
                 if (level.visible.Count > 0) levels.Add(level);
             }
             if (levels.Count == 0) return;
-            var bare = new Level { offset = -carried.main };
+            var bare = new Level { offset = 0 };
 
             var rises = new List<float> { 0 };
             foreach (var level in levels.Append(bare).Where(l => Mathf.Abs(l.offset) > Footwear.MinAdjust))
             { level.value = rises.Count; rises.Add(level.offset); }
-            if (rises.Count == 1) return; // every shoe is as high as the main shoe: nothing to do in game
+            if (rises.Count == 1) return;
 
             var holder = Child(root, Holder);
             var sizes = new List<string>();

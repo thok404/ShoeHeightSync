@@ -34,11 +34,11 @@ namespace ShoeHeightSync
         }
 
         public GameObject menuItem;
-        [Tooltip("上传时就按这双鞋定好站立高度和视角球。留空则保持模型原来的高度。")] public Renderer main;
-        public bool mainChosen;
+        [HideInInspector] public Renderer main; // Legacy selection, retained only for rollback.
+        [HideInInspector] public bool mainChosen;
         public List<Shoe> shoes = new List<Shoe>();
 
-        /// <summary>How much the avatar and its view ball are raised for good at upload, in metres.</summary>
+        /// <summary>Legacy main shoe measurement for compatibility. Not applied to the build.</summary>
         public float MainDrop(Transform avatar)
         {
             var shoe = main ? shoes.FirstOrDefault(s => s.mesh == main && s.use && s.IsOn(avatar)) : null;

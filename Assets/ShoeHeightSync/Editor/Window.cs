@@ -113,7 +113,7 @@ namespace ShoeHeightSync
             EditorGUILayout.Space(5);
             using (new EditorGUILayout.HorizontalScope())
             {
-                GUILayout.Label(Setup.Name + "   /   2.1.2", EditorStyles.boldLabel, GUILayout.ExpandWidth(false));
+                GUILayout.Label(Setup.Name + "   /   " + BuildPass.Version, EditorStyles.boldLabel, GUILayout.ExpandWidth(false));
                 if (cfg) GUILayout.Label(string.Format(Ui.Enabled, cfg.shoes.Count(s => s.use), cfg.shoes.Count), EditorStyles.miniLabel, GUILayout.ExpandWidth(false));
                 GUILayout.FlexibleSpace();
                 Ui.Picker();
@@ -152,7 +152,7 @@ namespace ShoeHeightSync
                 var r = (Renderer)EditorGUILayout.ObjectField(Ui.AddMesh, null, typeof(Renderer), true);
                 if (r) { Add(r); GUIUtility.ExitGUI(); }
             }
-            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox)) MainShoe();
+            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox)) HeightInfo();
             using (var list = new EditorGUILayout.ScrollViewScope(scroll))
             {
                 scroll = list.scrollPosition;
@@ -182,18 +182,13 @@ namespace ShoeHeightSync
             GUILayout.Label(Ui.Footer, EditorStyles.wordWrappedMiniLabel);
             EditorGUILayout.Space(3);
         }
-        void MainShoe()
+        void HeightInfo()
         {
             var shoes = cfg.shoes.Where(s => s.use && s.IsOn(avatar.transform)).ToList();
-            var names = shoes.Select(s => Title(s, avatar).Replace("/", "∕")).Prepend(Ui.NoMain).ToArray();
-            int now = shoes.FindIndex(s => s.mesh == cfg.main) + 1;
-            int next = EditorGUILayout.Popup(new GUIContent(Ui.Main, Ui.MainTip), now, names.Select(n => new GUIContent(n)).ToArray());
-            if (next != now) { Setup.Edit(cfg, () => { cfg.main = next == 0 ? null : shoes[next - 1].mesh; cfg.mainChosen = true; }); Comparison.Refresh(cfg); }
-            float main = cfg.MainDrop(avatar.transform);
             var foot = float.IsNaN(feet.barefootY) ? Ui.NoBare : string.Format(Ui.Bare, feet.barefootY * 1000);
-            GUILayout.Label(string.Format(Ui.FloorSummary, feet.floor == 0 ? Ui.Origin : Ui.Adjuster, foot, feet.view.y, feet.view.y + main), EditorStyles.wordWrappedMiniLabel);
-            float worst = shoes.Select(s => Mathf.Abs(1 - Footwear.Factor(feet.view.y + main, s.Drop - main))).DefaultIfEmpty(0).Max();
-            GUILayout.Label(string.Format(Ui.How, worst * 100), EditorStyles.wordWrappedMiniLabel);
+            float worst = shoes.Select(s => Mathf.Abs(1 - Footwear.Factor(feet.view.y, Mathf.Max(0, s.Drop)))).DefaultIfEmpty(0).Max();
+            GUILayout.Label(string.Format(Ui.FloorSummary, feet.floor == 0 ? Ui.Origin : Ui.Adjuster, foot, feet.view.y, worst * 100), EditorStyles.wordWrappedMiniLabel);
+            GUILayout.Label(Ui.How, EditorStyles.wordWrappedMiniLabel);
         }
         internal static string Title(Shoe shoe, VRCAvatarDescriptor av)
         {
@@ -215,7 +210,6 @@ namespace ShoeHeightSync
                     var rect = GUILayoutUtility.GetRect(30, EditorGUIUtility.singleLineHeight, GUILayout.ExpandWidth(true));
                     bool open = EditorGUI.Foldout(rect, expanded.Contains(shoe), new GUIContent(Title(shoe, avatar), path), true, foldout);
                     if (open != expanded.Contains(shoe)) { if (open) expanded.Add(shoe); else expanded.Remove(shoe); GUIUtility.ExitGUI(); }
-                    if (shoe.mesh && shoe.mesh == cfg.main && shoe.use) GUILayout.Label(Ui.Badge, EditorStyles.miniBoldLabel, GUILayout.ExpandWidth(false));
                     string result = $"{shoe.Drop * 1000:+0.0;-0.0;0.0} mm";
                     GUILayout.Label(new GUIContent(valid ? result : Ui.Check, notes.TryGetValue(shoe, out var hint) ? hint : path), EditorStyles.miniLabel, GUILayout.ExpandWidth(false));
                     using (new EditorGUI.DisabledScope(!valid))
